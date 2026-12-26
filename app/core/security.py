@@ -1,8 +1,13 @@
+
+import os
 from datetime import datetime, timedelta, timezone
 
-from jose import jwt
-from jose import JWTError
+from dotenv import load_dotenv
+from jose import jwt, JWTError
 from passlib.context import CryptContext
+
+# Load environment variables
+load_dotenv()
 
 # Password Hashing
 pwd_context = CryptContext(
@@ -11,9 +16,16 @@ pwd_context = CryptContext(
 )
 
 # JWT Settings
-SECRET_KEY = "medlink_secret_key_2026_change_this"
-ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 60
+SECRET_KEY = os.getenv("SECRET_KEY")
+
+if not SECRET_KEY:
+    raise ValueError("SECRET_KEY environment variable is not set")
+
+ALGORITHM = os.getenv("ALGORITHM", "HS256")
+
+ACCESS_TOKEN_EXPIRE_MINUTES = int(
+    os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "30")
+)
 
 
 def hash_password(password: str) -> str:
@@ -51,7 +63,6 @@ def create_access_token(
         SECRET_KEY,
         algorithm=ALGORITHM
     )
-
 
 
 def decode_access_token(token: str):
