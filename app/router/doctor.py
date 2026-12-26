@@ -1,5 +1,6 @@
 from fastapi import APIRouter, HTTPException, Depends
 from sqlalchemy import select, func
+from sqlalchemy.exc import IntegrityError
 from datetime import date
 from app.core.database import DBSessionDep
 
@@ -28,46 +29,34 @@ router = APIRouter(
     tags=["Doctors"]
 )
 
-
-# ============================================================
-# CREATE DOCTOR
-#
-# Hospital Admin -> Own hospital only
-# ============================================================
-
-@router.post(
-    "/",
-    response_model=DoctorResponse
-)
+@router.post("/", response_model=DoctorResponse)
 async def create_doctor(
     doctor: DoctorCreate,
     db: DBSessionDep,
-    current_user: User = Depends(
-        require_hospital_admin
-    ),
+    current_user: User = Depends(require_hospital_admin),
 ):
-
-    # ========================================================
-    # GET USER
-    # ========================================================
-
-    result = await db.execute(
-        select(User).where(
-            User.id == doctor.user_id
+    # Hospital Admin must belong to a hospital
+    if current_user.hospital_id is None:
+        raise HTTPException(
+            status_code=403,
+            detail="Hospital Admin is not assigned to a hospital"
         )
-    )
 
+
+    # Get user
+    result = await db.execute(
+        select(User).where(User.id == doctor.user_id)
+    )
     db_user = result.scalar_one_or_none()
 
     if db_user is None:
-        raise HTTPException(
-            status_code=404,
-            detail="User not found"
-        )
+        raise HTTPException(status_code=404, detail="User not found")
 
-    # ========================================================
-    # USER MUST BE DOCTOR
-    # ========================================================
+    if not db_user.is_active:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot create doctor profile for an inactive user"
+        )
 
     if db_user.role_id != 3:
         raise HTTPException(
@@ -75,37 +64,26 @@ async def create_doctor(
             detail="Selected user is not a Doctor"
         )
 
-    # ========================================================
-    # DOCTOR MUST BELONG TO SAME HOSPITAL
-    # ========================================================
-
     if db_user.hospital_id != current_user.hospital_id:
         raise HTTPException(
             status_code=403,
             detail="You can only create doctors for your hospital"
         )
 
-    # ========================================================
-    # GET DEPARTMENT
-    # ========================================================
-
+    # Get active department
     result = await db.execute(
         select(Department).where(
-            Department.id == doctor.department_id
+            Department.id == doctor.department_id,
+            Department.is_active == True
         )
     )
-
     department = result.scalar_one_or_none()
 
     if department is None:
         raise HTTPException(
             status_code=404,
-            detail="Department not found"
+            detail="Active department not found"
         )
-
-    # ========================================================
-    # DEPARTMENT MUST BELONG TO SAME HOSPITAL
-    # ========================================================
 
     if department.hospital_id != current_user.hospital_id:
         raise HTTPException(
@@ -113,16 +91,10 @@ async def create_doctor(
             detail="You can only assign doctors to departments from your hospital"
         )
 
-    # ========================================================
-    # CHECK DUPLICATE DOCTOR PROFILE
-    # ========================================================
-
+    # Check duplicate profile
     result = await db.execute(
-        select(Doctor).where(
-            Doctor.user_id == doctor.user_id
-        )
+        select(Doctor).where(Doctor.user_id == doctor.user_id)
     )
-
     existing = result.scalar_one_or_none()
 
     if existing:
@@ -131,10 +103,7 @@ async def create_doctor(
             detail="Doctor profile already exists"
         )
 
-    # ========================================================
-    # CREATE DOCTOR
-    # ========================================================
-
+    # Create doctor
     new_doctor = Doctor(
         user_id=doctor.user_id,
         department_id=doctor.department_id,
@@ -143,15 +112,25 @@ async def create_doctor(
         experience=doctor.experience,
         consultation_fee=doctor.consultation_fee,
     )
-
     db.add(new_doctor)
 
-    await db.commit()
+    try:
+        await db.commit()
+        await db.refresh(new_doctor)
 
-    await db.refresh(new_doctor)
+    except IntegrityError:
+        await db.rollback()
+
+        raise HTTPException(
+            status_code=400,
+            detail="Doctor profile already exists or invalid database reference"
+        )
 
     return new_doctor
-# ============================================================
+
+
+
+
 # GET MY DOCTOR PROFILE
 # Doctor only
 #
@@ -166,11 +145,11 @@ async def get_my_doctor_profile(
 ):
 
     result = await db.execute(
-        select(Doctor).where(
-            Doctor.user_id == current_user.id
-        )
+    select(Doctor).where(
+        Doctor.user_id == current_user.id,
+        Doctor.is_active == True
     )
-
+)
     doctor = result.scalar_one_or_none()
 
     if doctor is None:
@@ -222,81 +201,96 @@ async def doctor_dashboard(
 
     today = date.today()
 
-    # ========================================================
-    # TODAY'S APPOINTMENTS
-    # ========================================================
+# ========================================================
+# TODAY'S APPOINTMENTS
+# ========================================================
 
     result = await db.execute(
-        select(func.count(Appointment.id))
-        .where(
-            Appointment.doctor_id == doctor.id,
-            Appointment.appointment_date == today,
-            Appointment.is_active == True
-        )
+    select(func.count(Appointment.id))
+    .join(User, Appointment.patient_id == User.id)
+    .where(
+        Appointment.doctor_id == doctor.id,
+        Appointment.appointment_date == today,
+        Appointment.is_active == True,
+        User.is_active == True,
+        User.role_id == 8,
+        User.hospital_id == current_user.hospital_id
     )
-
+)
     today_appointments = result.scalar() or 0
 
-    # ========================================================
-    # PENDING APPOINTMENTS
-    # ========================================================
+
+# ========================================================
+# PENDING APPOINTMENTS
+# ========================================================
 
     result = await db.execute(
-        select(func.count(Appointment.id))
-        .where(
-            Appointment.doctor_id == doctor.id,
-            Appointment.status == "Pending",
-            Appointment.is_active == True
-        )
+    select(func.count(Appointment.id))
+    .join(User, Appointment.patient_id == User.id)
+    .where(
+        Appointment.doctor_id == doctor.id,
+        Appointment.status == "Pending",
+        Appointment.is_active == True,
+        User.is_active == True,
+        User.role_id == 8,
+        User.hospital_id == current_user.hospital_id
     )
-
+)
     pending_appointments = result.scalar() or 0
 
-    # ========================================================
-    # COMPLETED APPOINTMENTS
-    # ========================================================
+
+# ========================================================
+# COMPLETED APPOINTMENTS
+# ========================================================
 
     result = await db.execute(
-        select(func.count(Appointment.id))
-        .where(
-            Appointment.doctor_id == doctor.id,
-            Appointment.status == "Completed",
-            Appointment.is_active == True
-        )
+    select(func.count(Appointment.id))
+    .join(User, Appointment.patient_id == User.id)
+    .where(
+        Appointment.doctor_id == doctor.id,
+        Appointment.status == "Completed",
+        Appointment.is_active == True,
+        User.is_active == True,
+        User.role_id == 8,
+        User.hospital_id == current_user.hospital_id
     )
-
+)
     completed_appointments = result.scalar() or 0
 
-    # ========================================================
-    # TOTAL UNIQUE PATIENTS
-    # ========================================================
 
+# ========================================================
+# TOTAL UNIQUE PATIENTS
+# ========================================================
     result = await db.execute(
-        select(
-            func.count(
-                func.distinct(Appointment.patient_id)
-            )
-        )
-        .where(
-            Appointment.doctor_id == doctor.id,
-            Appointment.is_active == True
-        )
+    select(
+        func.count(func.distinct(Appointment.patient_id))
     )
-
+    .join(User, Appointment.patient_id == User.id)
+    .where(
+        Appointment.doctor_id == doctor.id,
+        Appointment.is_active == True,
+        User.is_active == True,
+        User.role_id == 8,
+        User.hospital_id == current_user.hospital_id
+    )
+)
     total_patients = result.scalar() or 0
 
     # ========================================================
-    # TOTAL LAB REPORTS
-    # ========================================================
-
+# TOTAL LAB REPORTS
+# ========================================================
     result = await db.execute(
-        select(func.count(LabReport.id))
-        .where(
-            LabReport.doctor_id == doctor.id,
-            LabReport.is_active == True
-        )
+    select(func.count(LabReport.id))
+    .join(
+        MedicalRecord,
+        LabReport.medical_record_id == MedicalRecord.id
     )
-
+    .where(
+        LabReport.doctor_id == doctor.id,
+        LabReport.is_active == True,
+        MedicalRecord.is_active == True
+    )
+)
     total_lab_reports = result.scalar() or 0
 
     # ========================================================
@@ -318,7 +312,7 @@ async def doctor_dashboard(
 # ============================================================
 # TODAY'S APPOINTMENTS
 #
-# Doctor -> Own appointments for today
+# Doctor -> Own active appointments for today
 # ============================================================
 
 @router.get("/today-appointments")
@@ -327,10 +321,7 @@ async def get_today_appointments(
     current_user: User = Depends(require_doctor),
 ):
 
-    # ========================================================
     # GET DOCTOR PROFILE
-    # ========================================================
-
     result = await db.execute(
         select(Doctor).where(
             Doctor.user_id == current_user.id,
@@ -346,23 +337,24 @@ async def get_today_appointments(
             detail="Doctor profile not found"
         )
 
-    # ========================================================
     # TODAY
-    # ========================================================
-
     today = date.today()
 
-    # ========================================================
-    # GET TODAY'S APPOINTMENTS
-    # ========================================================
-
+    # GET TODAY'S ACTIVE APPOINTMENTS
     result = await db.execute(
         select(Appointment)
+        .join(
+            User,
+            Appointment.patient_id == User.id
+        )
         .where(
             Appointment.doctor_id == doctor.id,
             Appointment.appointment_date == today,
-            Appointment.is_active == True
-        )
+            Appointment.is_active == True,
+            User.is_active == True,
+            User.role_id == 8,
+            User.hospital_id == current_user.hospital_id
+)
         .order_by(
             Appointment.appointment_time
         )
@@ -370,10 +362,7 @@ async def get_today_appointments(
 
     appointments = result.scalars().all()
 
-    # ========================================================
     # RESPONSE
-    # ========================================================
-
     return [
         {
             "appointment_id": appointment.id,
@@ -424,7 +413,9 @@ async def get_patient_history(
     result = await db.execute(
         select(User).where(
             User.id == patient_id,
-            User.role_id == 8
+            User.role_id == 8,
+            User.is_active == True,
+            User.hospital_id == current_user.hospital_id
         )
     )
 
@@ -481,12 +472,12 @@ async def get_patient_history(
         select(Prescription)
         .join(
             MedicalRecord,
-            Prescription.medical_record_id
-            == MedicalRecord.id
+            Prescription.medical_record_id == MedicalRecord.id
         )
         .where(
             MedicalRecord.patient_id == patient_id,
             MedicalRecord.doctor_id == doctor.id,
+            MedicalRecord.is_active == True,
             Prescription.is_active == True
         )
         .order_by(
@@ -502,9 +493,16 @@ async def get_patient_history(
 
     result = await db.execute(
         select(LabReport)
+        .join(
+            MedicalRecord,
+            LabReport.medical_record_id == MedicalRecord.id
+        )
         .where(
             LabReport.patient_id == patient_id,
             LabReport.doctor_id == doctor.id,
+            MedicalRecord.patient_id == patient_id,
+            MedicalRecord.doctor_id == doctor.id,
+            MedicalRecord.is_active == True,
             LabReport.is_active == True
         )
         .order_by(
@@ -573,15 +571,8 @@ async def get_patient_history(
             for report in lab_reports
         ]
     }
-
 # ============================================================
-# GET ALL DOCTORS
-#
-# Super Admin  -> All hospitals
-# Hospital Admin -> Own hospital
-# Doctor       -> Own hospital
-# Nurse        -> Own hospital
-# Patient      -> Own hospital
+# GET ALL ACTIVE DOCTORS
 # ============================================================
 
 @router.get(
@@ -590,27 +581,10 @@ async def get_patient_history(
 )
 async def get_all_doctors(
     db: DBSessionDep,
-    current_user: User = Depends(
-        get_current_user
-    ),
+    current_user: User = Depends(get_current_user),
 ):
 
-    # ========================================================
-    # SUPER ADMIN
-    # ========================================================
-
     if current_user.role_id == 1:
-
-        result = await db.execute(
-            select(Doctor)
-        )
-
-    # ========================================================
-    # OTHER USERS
-    # Own hospital doctors only
-    # ========================================================
-
-    elif current_user.role_id in [2, 3, 4, 8]:
 
         result = await db.execute(
             select(Doctor)
@@ -619,17 +593,35 @@ async def get_all_doctors(
                 Doctor.user_id == User.id
             )
             .where(
-                User.hospital_id
-                == current_user.hospital_id
+                Doctor.is_active == True,
+                User.is_active == True,
+                User.role_id == 3
             )
         )
 
-    # ========================================================
-    # OTHER ROLES
-    # ========================================================
+    elif current_user.role_id in [2, 3, 4, 8]:
+
+        if current_user.hospital_id is None:
+            raise HTTPException(
+                status_code=403,
+                detail="You are not assigned to a hospital"
+            )
+
+        result = await db.execute(
+            select(Doctor)
+            .join(
+                User,
+                Doctor.user_id == User.id
+            )
+            .where(
+                Doctor.is_active == True,
+                User.is_active == True,
+                User.role_id == 3,
+                User.hospital_id == current_user.hospital_id
+            )
+        )
 
     else:
-
         raise HTTPException(
             status_code=403,
             detail="You are not authorized to view doctors"
@@ -639,7 +631,7 @@ async def get_all_doctors(
 
     return doctors
 
-    # ============================================================
+   # ============================================================
 # GET DOCTOR BY ID
 #
 # Super Admin      -> Any hospital
@@ -656,18 +648,13 @@ async def get_all_doctors(
 async def get_doctor(
     doctor_id: int,
     db: DBSessionDep,
-    current_user: User = Depends(
-        get_current_user
-    ),
+    current_user: User = Depends(get_current_user),
 ):
-
-    # ========================================================
-    # GET DOCTOR
-    # ========================================================
-
+    # GET ACTIVE DOCTOR
     result = await db.execute(
         select(Doctor).where(
-            Doctor.id == doctor_id
+            Doctor.id == doctor_id,
+            Doctor.is_active == True
         )
     )
 
@@ -679,31 +666,13 @@ async def get_doctor(
             detail="Doctor not found"
         )
 
-    # ========================================================
-    # SUPER ADMIN
-    # ========================================================
-
-    if current_user.role_id == 1:
-        return doctor
-
-    # ========================================================
-    # ALLOWED ROLES
-    # ========================================================
-
-    if current_user.role_id not in [2, 3, 4, 8]:
-
-        raise HTTPException(
-            status_code=403,
-            detail="You are not authorized to view this doctor"
-        )
-
-    # ========================================================
-    # GET DOCTOR'S USER
-    # ========================================================
-
+    # VERIFY ACTIVE DOCTOR USER FOR EVERY ROLE,
+    # INCLUDING SUPER ADMIN
     user_result = await db.execute(
         select(User).where(
-            User.id == doctor.user_id
+            User.id == doctor.user_id,
+            User.is_active == True,
+            User.role_id == 3
         )
     )
 
@@ -712,21 +681,38 @@ async def get_doctor(
     if doctor_user is None:
         raise HTTPException(
             status_code=404,
-            detail="Doctor user not found"
+            detail="Doctor not found"
         )
 
-    # ========================================================
-    # HOSPITAL RESTRICTION
-    # ========================================================
+    # SUPER ADMIN - CAN VIEW DOCTORS FROM ANY HOSPITAL
+    if current_user.role_id == 1:
+        return doctor
+
+    # OTHER ALLOWED ROLES
+    if current_user.role_id not in [2, 3, 4, 8]:
+        raise HTTPException(
+            status_code=403,
+            detail="You are not authorized to view this doctor"
+        )
+
+    # HOSPITAL ACCESS CHECK
+    if current_user.hospital_id is None:
+        raise HTTPException(
+            status_code=403,
+            detail="Hospital access not assigned"
+        )
 
     if doctor_user.hospital_id != current_user.hospital_id:
-
         raise HTTPException(
             status_code=403,
             detail="You can only access doctors from your hospital"
         )
 
     return doctor
+
+
+
+
 
 # ============================================================
 # UPDATE DOCTOR
@@ -754,12 +740,13 @@ async def update_doctor(
     # ========================================================
     # GET DOCTOR
     # ========================================================
-
     result = await db.execute(
-        select(Doctor).where(
-            Doctor.id == doctor_id
-        )
+    select(Doctor).where(
+        Doctor.id == doctor_id,
+        Doctor.is_active == True
     )
+)
+
 
     doctor = result.scalar_one_or_none()
 
@@ -768,67 +755,56 @@ async def update_doctor(
             status_code=404,
             detail="Doctor not found"
         )
-
     # ========================================================
-    # GET DOCTOR USER
-    # ========================================================
-
+# GET ACTIVE DOCTOR USER
+# ========================================================
     user_result = await db.execute(
-        select(User).where(
-            User.id == doctor.user_id
-        )
+    select(User).where(
+        User.id == doctor.user_id,
+        User.is_active == True,
+        User.role_id == 3
+    )
+)
+    doctor_user = user_result.scalar_one_or_none()
+    if doctor_user is None:
+     raise HTTPException(
+        status_code=404,
+        detail="Doctor user not found or inactive"
     )
 
-    doctor_user = user_result.scalar_one_or_none()
-
-    if doctor_user is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Doctor user not found"
-        )
 
     # ========================================================
-    # SUPER ADMIN
-    # Can update any doctor
+    # ROLE-BASED PERMISSION CHECK
     # ========================================================
 
     if current_user.role_id == 1:
+        # Super Admin can update any doctor.
         pass
 
-    # ========================================================
-    # HOSPITAL ADMIN
-    # Own hospital doctors only
-    # ========================================================
-
     elif current_user.role_id == 2:
+        # Hospital Admin can update doctors in own hospital only.
+        if current_user.hospital_id is None:
+            raise HTTPException(
+                status_code=403,
+                detail="Hospital Admin is not assigned to a hospital"
+            )
 
         if doctor_user.hospital_id != current_user.hospital_id:
-
             raise HTTPException(
                 status_code=403,
                 detail="You can only update doctors from your hospital"
             )
 
-    # ========================================================
-    # DOCTOR
-    # Own profile only
-    # ========================================================
-
     elif current_user.role_id == 3:
-
+        # # Doctor can update own profile only.
         if doctor.user_id != current_user.id:
-
             raise HTTPException(
                 status_code=403,
                 detail="You can only update your own doctor profile"
             )
 
-    # ========================================================
-    # OTHER ROLES
-    # ========================================================
 
     else:
-
         raise HTTPException(
             status_code=403,
             detail="You are not authorized to update doctor profiles"
@@ -839,10 +815,11 @@ async def update_doctor(
     # ========================================================
 
     department_result = await db.execute(
-        select(Department).where(
-            Department.id == request.department_id
-        )
+    select(Department).where(
+        Department.id == request.department_id,
+        Department.is_active == True
     )
+)
 
     department = department_result.scalar_one_or_none()
 
@@ -855,16 +832,11 @@ async def update_doctor(
     # ========================================================
     # DEPARTMENT HOSPITAL CHECK
     # ========================================================
-
-    if current_user.role_id != 1:
-
-        if department.hospital_id != current_user.hospital_id:
-
-            raise HTTPException(
-                status_code=403,
-                detail="You can only assign departments from your hospital"
-            )
-
+    if department.hospital_id != doctor_user.hospital_id:
+        raise HTTPException(
+        status_code=403,
+        detail="Doctor and department must belong to the same hospital"
+    )
     # ========================================================
     # UPDATE DOCTOR
     # ========================================================
@@ -874,7 +846,7 @@ async def update_doctor(
     doctor.qualification = request.qualification
     doctor.experience = request.experience
     doctor.consultation_fee = request.consultation_fee
-    doctor.is_active = request.is_active
+
 
     # ========================================================
     # SAVE
@@ -886,21 +858,29 @@ async def update_doctor(
 
     return doctor
 
+
 # ============================================================
-# DELETE DOCTOR
-# Hospital Admin only
+# DELETE DOCTOR (SOFT DELETE)
 # ============================================================
 
 @router.delete("/{doctor_id}")
 async def delete_doctor(
     doctor_id: int,
     db: DBSessionDep,
-    current_user: User = Depends(require_hospital_admin),
+    current_user: User = Depends(get_current_user),
 ):
+
+    # Only Super Admin and Hospital Admin
+    if current_user.role_id not in [1, 2]:
+        raise HTTPException(
+            status_code=403,
+            detail="Only Super Admin and Hospital Admin can deactivate doctors"
+        )
 
     result = await db.execute(
         select(Doctor).where(
-            Doctor.id == doctor_id
+            Doctor.id == doctor_id,
+            Doctor.is_active == True
         )
     )
 
@@ -909,12 +889,50 @@ async def delete_doctor(
     if doctor is None:
         raise HTTPException(
             status_code=404,
-            detail="Doctor not found"
+            detail="Active doctor not found"
+        )
+    # ========================================================
+    # GET ACTIVE DOCTOR USER
+    # ========================================================
+
+    user_result = await db.execute(
+        select(User).where(
+            User.id == doctor.user_id,
+            User.is_active == True,
+            User.role_id == 3
+        )
+    )
+
+    doctor_user = user_result.scalar_one_or_none()
+
+    if doctor_user is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Doctor user not found or inactive"
         )
 
-    await db.delete(doctor)
+    # Hospital Admin can access only own hospital
+    if current_user.role_id == 2:
+
+        if current_user.hospital_id is None:
+            raise HTTPException(
+                status_code=403,
+                detail="Hospital Admin is not assigned to a hospital"
+            )
+
+        if doctor_user.hospital_id != current_user.hospital_id:
+            raise HTTPException(
+                status_code=403,
+                detail="You can deactivate doctors only in your hospital"
+            )
+
+    # Soft delete - preserve historical records
+    doctor.is_active = False
+
     await db.commit()
 
     return {
-        "message": "Doctor deleted successfully"
+        "message": "Doctor deactivated successfully",
+        "doctor_id": doctor_id,
+        "is_active": False
     }

@@ -1,3 +1,6 @@
+
+from datetime import date
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 
@@ -5,6 +8,7 @@ from app.core.auth import get_current_user
 from app.core.database import DBSessionDep
 
 from app.models.medicine import Medicine
+from app.models.medicine_stock_transaction import MedicineStockTransaction
 from app.models.user import User
 
 from app.schema.medicine import (
@@ -20,10 +24,33 @@ router = APIRouter(
 )
 
 
-# ---------------------------------------------------------
+# ============================================================
+# COMMON VALIDATION
+# ============================================================
+
+def validate_active_user(current_user: User):
+    if not current_user.is_active:
+        raise HTTPException(
+            status_code=403,
+            detail="Inactive users cannot access medicine inventory"
+        )
+
+
+def validate_hospital_user(current_user: User):
+    if current_user.hospital_id is None:
+        raise HTTPException(
+            status_code=403,
+            detail="You are not assigned to a hospital"
+        )
+
+
+# ============================================================
 # CREATE MEDICINE
 # Hospital Admin / Pharmacist
-# ---------------------------------------------------------
+#
+# Opening stock is recorded automatically.
+# ============================================================
+
 @router.post(
     "/",
     response_model=MedicineResponse
@@ -33,16 +60,20 @@ async def create_medicine(
     db: DBSessionDep,
     current_user: User = Depends(get_current_user),
 ):
+    validate_active_user(current_user)
+
     if current_user.role_id not in [2, 7]:
         raise HTTPException(
             status_code=403,
             detail="Only Hospital Admin or Pharmacist can create medicines"
         )
 
+    validate_hospital_user(current_user)
+
     if medicine.hospital_id != current_user.hospital_id:
         raise HTTPException(
             status_code=403,
-            detail="You can only manage medicines for your own hospital"
+            detail="You can only create medicines for your own hospital"
         )
 
     if medicine.quantity < 0:
@@ -58,27 +89,53 @@ async def create_medicine(
         )
 
     new_medicine = Medicine(
-        hospital_id=medicine.hospital_id,
-        medicine_name=medicine.medicine_name,
+        hospital_id=current_user.hospital_id,
+        medicine_name=medicine.medicine_name.strip(),
         generic_name=medicine.generic_name,
         category=medicine.category,
         manufacturer=medicine.manufacturer,
-        unit=medicine.unit,
+        unit=medicine.unit.strip(),
         quantity=medicine.quantity,
         reorder_level=medicine.reorder_level,
         is_active=True,
     )
 
-    db.add(new_medicine)
-    await db.commit()
-    await db.refresh(new_medicine)
+    try:
+        db.add(new_medicine)
 
-    return new_medicine
+        # Generate medicine ID before creating stock transaction.
+        await db.flush()
+
+        # Record opening stock.
+        if medicine.quantity > 0:
+            opening_transaction = MedicineStockTransaction(
+                medicine_id=new_medicine.id,
+                transaction_type="IN",
+                quantity=medicine.quantity,
+                reason="Opening stock during medicine creation",
+                transaction_date=date.today(),
+                performed_by=current_user.id,
+                is_active=True,
+            )
+
+            db.add(opening_transaction)
+
+        await db.commit()
+        await db.refresh(new_medicine)
+
+        return new_medicine
+
+    except Exception:
+        await db.rollback()
+        raise
 
 
-# ---------------------------------------------------------
+# ============================================================
 # GET ALL MEDICINES
-# ---------------------------------------------------------
+# Super Admin -> All hospitals
+# Admin / Nurse / Pharmacist -> Own hospital
+# ============================================================
+
 @router.get(
     "/",
     response_model=list[MedicineResponse]
@@ -87,19 +144,20 @@ async def get_medicines(
     db: DBSessionDep,
     current_user: User = Depends(get_current_user),
 ):
+    validate_active_user(current_user)
+
+    query = select(Medicine).where(
+        Medicine.is_active == True
+    )
+
     if current_user.role_id == 1:
-        result = await db.execute(
-            select(Medicine).where(
-                Medicine.is_active == True
-            )
-        )
+        pass
 
     elif current_user.role_id in [2, 4, 7]:
-        result = await db.execute(
-            select(Medicine).where(
-                Medicine.hospital_id == current_user.hospital_id,
-                Medicine.is_active == True
-            )
+        validate_hospital_user(current_user)
+
+        query = query.where(
+            Medicine.hospital_id == current_user.hospital_id
         )
 
     else:
@@ -108,12 +166,15 @@ async def get_medicines(
             detail="You are not allowed to view medicine inventory"
         )
 
+    result = await db.execute(query)
+
     return result.scalars().all()
 
 
-# ---------------------------------------------------------
-# GET AVAILABLE / LOW STOCK MEDICINES
-# ---------------------------------------------------------
+# ============================================================
+# GET LOW STOCK MEDICINES
+# ============================================================
+
 @router.get(
     "/low-stock",
     response_model=list[MedicineResponse]
@@ -122,6 +183,8 @@ async def get_low_stock_medicines(
     db: DBSessionDep,
     current_user: User = Depends(get_current_user),
 ):
+    validate_active_user(current_user)
+
     if current_user.role_id not in [1, 2, 7]:
         raise HTTPException(
             status_code=403,
@@ -134,6 +197,8 @@ async def get_low_stock_medicines(
     )
 
     if current_user.role_id != 1:
+        validate_hospital_user(current_user)
+
         query = query.where(
             Medicine.hospital_id == current_user.hospital_id
         )
@@ -143,9 +208,10 @@ async def get_low_stock_medicines(
     return result.scalars().all()
 
 
-# ---------------------------------------------------------
+# ============================================================
 # GET MEDICINE BY ID
-# ---------------------------------------------------------
+# ============================================================
+
 @router.get(
     "/{medicine_id}",
     response_model=MedicineResponse
@@ -155,6 +221,8 @@ async def get_medicine(
     db: DBSessionDep,
     current_user: User = Depends(get_current_user),
 ):
+    validate_active_user(current_user)
+
     result = await db.execute(
         select(Medicine).where(
             Medicine.id == medicine_id,
@@ -179,6 +247,8 @@ async def get_medicine(
             detail="You are not allowed to view this medicine"
         )
 
+    validate_hospital_user(current_user)
+
     if medicine.hospital_id != current_user.hospital_id:
         raise HTTPException(
             status_code=403,
@@ -188,9 +258,13 @@ async def get_medicine(
     return medicine
 
 
-# ---------------------------------------------------------
+# ============================================================
 # UPDATE MEDICINE
-# ---------------------------------------------------------
+#
+# Quantity cannot be updated here.
+# Use Medicine Stock API for stock changes.
+# ============================================================
+
 @router.put(
     "/{medicine_id}",
     response_model=MedicineResponse
@@ -201,11 +275,15 @@ async def update_medicine(
     db: DBSessionDep,
     current_user: User = Depends(get_current_user),
 ):
+    validate_active_user(current_user)
+
     if current_user.role_id not in [2, 7]:
         raise HTTPException(
             status_code=403,
             detail="Only Hospital Admin or Pharmacist can update medicines"
         )
+
+    validate_hospital_user(current_user)
 
     result = await db.execute(
         select(Medicine).where(
@@ -232,30 +310,56 @@ async def update_medicine(
         exclude_unset=True
     )
 
-    if "quantity" in update_data and update_data["quantity"] < 0:
+    if not update_data:
         raise HTTPException(
             status_code=400,
-            detail="Quantity cannot be negative"
+            detail="No update data provided"
         )
 
-    if "reorder_level" in update_data and update_data["reorder_level"] < 0:
-        raise HTTPException(
-            status_code=400,
-            detail="Reorder level cannot be negative"
-        )
+    # Validate explicitly supplied nullable fields.
+    for field in ["medicine_name", "unit"]:
+        if field in update_data and update_data[field] is None:
+            raise HTTPException(
+                status_code=422,
+                detail=f"{field} cannot be null"
+            )
 
-    for field, value in update_data.items():
-        setattr(medicine, field, value)
+    if "medicine_name" in update_data:
+        update_data["medicine_name"] = update_data["medicine_name"].strip()
 
-    await db.commit()
-    await db.refresh(medicine)
+        if not update_data["medicine_name"]:
+            raise HTTPException(
+                status_code=422,
+                detail="Medicine name cannot be empty"
+            )
 
-    return medicine
+    if "unit" in update_data:
+        update_data["unit"] = update_data["unit"].strip()
+
+        if not update_data["unit"]:
+            raise HTTPException(
+                status_code=422,
+                detail="Unit cannot be empty"
+            )
+
+    try:
+        for field, value in update_data.items():
+            setattr(medicine, field, value)
+
+        await db.commit()
+        await db.refresh(medicine)
+
+        return medicine
+
+    except Exception:
+        await db.rollback()
+        raise
 
 
-# ---------------------------------------------------------
+# ============================================================
 # DELETE MEDICINE - SOFT DELETE
-# ---------------------------------------------------------
+# ============================================================
+
 @router.delete(
     "/{medicine_id}"
 )
@@ -264,11 +368,15 @@ async def delete_medicine(
     db: DBSessionDep,
     current_user: User = Depends(get_current_user),
 ):
+    validate_active_user(current_user)
+
     if current_user.role_id not in [2, 7]:
         raise HTTPException(
             status_code=403,
             detail="Only Hospital Admin or Pharmacist can delete medicines"
         )
+
+    validate_hospital_user(current_user)
 
     result = await db.execute(
         select(Medicine).where(
@@ -291,10 +399,21 @@ async def delete_medicine(
             detail="You can only delete medicines from your own hospital"
         )
 
-    medicine.is_active = False
+    if medicine.quantity > 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot deactivate medicine while stock is available. Clear or transfer the stock first."
+        )
 
-    await db.commit()
+    try:
+        medicine.is_active = False
 
-    return {
-        "message": "Medicine deleted successfully"
-    }
+        await db.commit()
+
+        return {
+            "message": "Medicine deactivated successfully"
+        }
+
+    except Exception:
+        await db.rollback()
+        raise

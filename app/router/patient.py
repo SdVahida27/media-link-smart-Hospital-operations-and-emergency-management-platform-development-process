@@ -1,3 +1,4 @@
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 
@@ -96,6 +97,8 @@ async def create_patient(
     await db.refresh(patient)
 
     return patient
+
+
 @router.get("/me", response_model=PatientResponse)
 async def get_my_patient_profile(
     db: DBSessionDep,
@@ -123,6 +126,8 @@ async def get_my_patient_profile(
         )
 
     return patient
+
+
 @router.get("/", response_model=list[PatientResponse])
 async def get_all_patients(
     db: DBSessionDep,
@@ -167,6 +172,8 @@ async def get_all_patients(
         )
 
     return result.scalars().all()
+
+
 @router.get("/{patient_id}", response_model=PatientResponse)
 async def get_patient_by_id(
     patient_id: int,
@@ -219,6 +226,8 @@ async def get_patient_by_id(
             status_code=403,
             detail="You are not authorized to view patients"
         )
+
+
 @router.patch("/{patient_id}", response_model=PatientResponse)
 async def update_patient(
     patient_id: int,
@@ -226,12 +235,14 @@ async def update_patient(
     db: DBSessionDep,
     current_user: User = Depends(get_current_user),
 ):
+    # Find patient by ID.
+    # Do not filter is_active here because Super Admin
+    # must be able to reactivate an inactive profile.
     result = await db.execute(
         select(Patient, User.hospital_id)
         .join(User, Patient.user_id == User.id)
         .where(
-            Patient.id == patient_id,
-            Patient.is_active == True
+            Patient.id == patient_id
         )
     )
 
@@ -265,6 +276,13 @@ async def update_patient(
                 detail="You can update only your own patient profile"
             )
 
+        # Patient cannot change their own active status
+        if patient_data.is_active is not None:
+            raise HTTPException(
+                status_code=403,
+                detail="Patients cannot change their profile active status"
+            )
+
     else:
         raise HTTPException(
             status_code=403,
@@ -280,6 +298,8 @@ async def update_patient(
     await db.refresh(patient)
 
     return patient
+
+
 @router.delete("/{patient_id}")
 async def delete_patient(
     patient_id: int,

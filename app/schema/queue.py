@@ -1,6 +1,7 @@
+
 from datetime import date
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
 class QueueCreate(BaseModel):
@@ -8,8 +9,9 @@ class QueueCreate(BaseModel):
 
 
 class QueueUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     status: str | None = None
-    is_active: bool | None = None
 
 
 class QueueResponse(BaseModel):

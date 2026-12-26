@@ -1,3 +1,4 @@
+
 from sqlalchemy import (
     Boolean,
     Column,
@@ -5,6 +6,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import relationship
 
@@ -13,6 +15,13 @@ from app.core.database import Base
 
 class MedicalRecord(Base):
     __tablename__ = "medical_records"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "appointment_id",
+            name="uq_medical_record_appointment"
+        ),
+    )
 
     id = Column(
         Integer,
@@ -64,9 +73,9 @@ class MedicalRecord(Base):
     )
 
     appointment = relationship(
-    "Appointment",
-    back_populates="medical_records"
-)
+        "Appointment",
+        back_populates="medical_records"
+    )
 
     patient = relationship(
         "User",
@@ -76,11 +85,13 @@ class MedicalRecord(Base):
     doctor = relationship(
         "Doctor"
     )
+
     prescriptions = relationship(
-    "Prescription",
-    back_populates="medical_record"
-)
+        "Prescription",
+        back_populates="medical_record"
+    )
+
     lab_reports = relationship(
-    "LabReport",
-    back_populates="medical_record"
-)
+        "LabReport",
+        back_populates="medical_record"
+    )

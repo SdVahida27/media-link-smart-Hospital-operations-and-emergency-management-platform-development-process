@@ -1,3 +1,4 @@
+
 from app.core.database import Base
 
 from app.models.hospital import Hospital
@@ -18,6 +19,17 @@ from app.models.queue import Queue
 from app.models.room import Room
 from app.models.bed import Bed
 from app.models.admission import Admission
+from app.models.hospital_navigation_path import HospitalNavigationPath
+
+# Additional models
+from app.models.hospital_location import HospitalLocation
+from app.models.lab_test_request import LabTestRequest
+from app.models.medicine import Medicine
+from app.models.medicine_dispensing import MedicineDispensing
+from app.models.medicine_reorder_request import MedicineReorderRequest
+from app.models.medicine_stock_transaction import MedicineStockTransaction
+from app.models.medicine_reorder_receipt import MedicineReorderReceipt
+from app.models.notification import Notification
 
 __all__ = [
     "Base",
@@ -38,5 +50,14 @@ __all__ = [
     "Queue",
     "Room",
     "Bed",
-    "Admission"
+    "Admission",
+    "HospitalNavigationPath",
+    "HospitalLocation",
+    "LabTestRequest",
+    "Medicine",
+    "MedicineDispensing",
+    "MedicineReorderRequest",
+    "MedicineStockTransaction",
+    "MedicineReorderReceipt",
+    "Notification",
 ]

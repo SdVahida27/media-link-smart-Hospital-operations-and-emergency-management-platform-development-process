@@ -150,3 +150,7 @@ omit = [
     "app/schema/*", # folder with your Pydantic models
     "app/models/*", # folder with your SQLAlchemy models
 ]
+
+[tool.pytest.ini_options]
+asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "function"

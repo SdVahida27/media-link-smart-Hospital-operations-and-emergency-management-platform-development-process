@@ -1,19 +1,23 @@
+
 from fastapi import APIRouter, HTTPException, Depends
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from app.core.database import DBSessionDep
-from app.core.auth import (
-    require_super_admin,
-     get_current_user,
-    require_hospital_admin,
-)
+from app.core.auth import get_current_user
+
 from app.models.department import Department
 from app.models.user import User
+from app.models.hospital import Hospital
+from app.models.doctor import Doctor
+from app.models.nurse import Nurse
+
 from app.schema.department import (
     DepartmentCreate,
     DepartmentUpdate,
     DepartmentResponse,
 )
+
 
 router = APIRouter(
     prefix="/api/departments",
@@ -22,10 +26,25 @@ router = APIRouter(
 
 
 # ============================================================
-# CREATE DEPARTMENT
-#
-# Super Admin    -> Any hospital
+# DEPARTMENT ADMIN PERMISSION
+# Super Admin    -> All hospitals
 # Hospital Admin -> Own hospital only
+# ============================================================
+
+async def require_department_admin(
+    current_user: User = Depends(get_current_user),
+):
+    if current_user.role_id not in [1, 2]:
+        raise HTTPException(
+            status_code=403,
+            detail="Only Super Admin or Hospital Admin can access this resource"
+        )
+
+    return current_user
+
+
+# ============================================================
+# CREATE DEPARTMENT
 # ============================================================
 
 @router.post(
@@ -35,27 +54,33 @@ router = APIRouter(
 async def create_department(
     department: DepartmentCreate,
     db: DBSessionDep,
-    current_user: User = Depends(
-        require_hospital_admin
-    ),
+    current_user: User = Depends(require_department_admin),
 ):
 
-    # ========================================================
-    # HOSPITAL ADMIN HOSPITAL CHECK
-    # ========================================================
-
+    # Hospital Admin can create only in own hospital
     if current_user.role_id == 2:
-
         if department.hospital_id != current_user.hospital_id:
             raise HTTPException(
                 status_code=403,
                 detail="You can only create departments for your hospital"
             )
 
-    # ========================================================
-    # CHECK DUPLICATE DEPARTMENT
-    # ========================================================
+    # Check hospital exists and is active
+    hospital_result = await db.execute(
+        select(Hospital).where(
+            Hospital.id == department.hospital_id
+        )
+    )
 
+    hospital = hospital_result.scalar_one_or_none()
+
+    if hospital is None or not hospital.is_active:
+        raise HTTPException(
+            status_code=404,
+            detail="Hospital not found or inactive"
+        )
+
+    # Check duplicate department name
     result = await db.execute(
         select(Department).where(
             Department.name == department.name,
@@ -71,10 +96,6 @@ async def create_department(
             detail="Department already exists in this hospital"
         )
 
-    # ========================================================
-    # CREATE
-    # ========================================================
-
     new_department = Department(
         name=department.name,
         description=department.description,
@@ -82,21 +103,25 @@ async def create_department(
         is_active=True,
     )
 
-    db.add(new_department)
+    try:
+        db.add(new_department)
+        await db.commit()
+        await db.refresh(new_department)
 
-    await db.commit()
-    await db.refresh(new_department)
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(
+            status_code=400,
+            detail="Unable to create department. Check hospital and department details."
+        )
 
     return new_department
+
+
 # ============================================================
 # GET ALL DEPARTMENTS
-#
-# Super Admin      -> All hospitals
-# Hospital Admin   -> Own hospital
-# Doctor           -> Own hospital
-# Nurse            -> Own hospital
-# Patient          -> Own hospital
-#
+# Super Admin -> All hospitals
+# Hospital Admin, Doctor, Nurse, Patient -> Own hospital
 # Only active departments
 # ============================================================
 
@@ -106,14 +131,8 @@ async def create_department(
 )
 async def get_all_departments(
     db: DBSessionDep,
-    current_user: User = Depends(
-        get_current_user
-    ),
+    current_user: User = Depends(get_current_user),
 ):
-
-    # ========================================================
-    # SUPER ADMIN
-    # ========================================================
 
     if current_user.role_id == 1:
 
@@ -123,42 +142,32 @@ async def get_all_departments(
             )
         )
 
-    # ========================================================
-    # OTHER ROLES
-    # ========================================================
-
     elif current_user.role_id in [2, 3, 4, 8]:
+
+        if current_user.hospital_id is None:
+            raise HTTPException(
+                status_code=403,
+                detail="User is not assigned to a hospital"
+            )
 
         result = await db.execute(
             select(Department).where(
-                Department.hospital_id
-                == current_user.hospital_id,
+                Department.hospital_id == current_user.hospital_id,
                 Department.is_active == True
             )
         )
 
-    # ========================================================
-    # UNAUTHORIZED
-    # ========================================================
-
     else:
-
         raise HTTPException(
             status_code=403,
             detail="You are not authorized to view departments"
         )
 
-    departments = result.scalars().all()
+    return result.scalars().all()
 
-    return departments
+
 # ============================================================
 # GET DEPARTMENT BY ID
-#
-# Super Admin      -> Any hospital
-# Hospital Admin   -> Own hospital
-# Doctor           -> Own hospital
-# Nurse            -> Own hospital
-# Patient          -> Own hospital
 # ============================================================
 
 @router.get(
@@ -168,18 +177,13 @@ async def get_all_departments(
 async def get_department(
     department_id: int,
     db: DBSessionDep,
-    current_user: User = Depends(
-        get_current_user
-    ),
+    current_user: User = Depends(get_current_user),
 ):
-
-    # ========================================================
-    # GET DEPARTMENT
-    # ========================================================
 
     result = await db.execute(
         select(Department).where(
-            Department.id == department_id
+            Department.id == department_id,
+            Department.is_active == True
         )
     )
 
@@ -191,54 +195,34 @@ async def get_department(
             detail="Department not found"
         )
 
-    # ========================================================
-    # SUPER ADMIN
-    # ========================================================
-
     if current_user.role_id == 1:
         return department
 
-    # ========================================================
-    # ALLOWED ROLES
-    # ========================================================
-
     if current_user.role_id not in [2, 3, 4, 8]:
-
         raise HTTPException(
             status_code=403,
             detail="You are not authorized to view this department"
         )
 
-    # ========================================================
-    # HOSPITAL RESTRICTION
-    # ========================================================
+    if current_user.hospital_id is None:
+        raise HTTPException(
+            status_code=403,
+            detail="User is not assigned to a hospital"
+        )
 
     if department.hospital_id != current_user.hospital_id:
-
         raise HTTPException(
             status_code=403,
             detail="You can only access departments from your hospital"
         )
 
-    # ========================================================
-    # ACTIVE CHECK
-    # ========================================================
-
-    if not department.is_active:
-
-        raise HTTPException(
-            status_code=404,
-            detail="Department not found"
-        )
-
     return department
 
-# Update Department
+
 # ============================================================
 # UPDATE DEPARTMENT
-#
-# Super Admin      -> Any hospital
-# Hospital Admin   -> Own hospital only
+# Super Admin -> Any hospital
+# Hospital Admin -> Own hospital only
 # ============================================================
 
 @router.put(
@@ -249,18 +233,13 @@ async def update_department(
     department_id: int,
     department: DepartmentUpdate,
     db: DBSessionDep,
-    current_user: User = Depends(
-        require_hospital_admin
-    ),
+    current_user: User = Depends(require_department_admin),
 ):
-
-    # ========================================================
-    # GET DEPARTMENT
-    # ========================================================
 
     result = await db.execute(
         select(Department).where(
-            Department.id == department_id
+            Department.id == department_id,
+            Department.is_active == True
         )
     )
 
@@ -272,29 +251,26 @@ async def update_department(
             detail="Department not found"
         )
 
-    # ========================================================
-    # HOSPITAL ADMIN
-    # Own hospital only
-    # ========================================================
-
+    # Hospital Admin can update only own hospital
     if current_user.role_id == 2:
-
         if db_department.hospital_id != current_user.hospital_id:
-
             raise HTTPException(
                 status_code=403,
                 detail="You can only update departments from your hospital"
             )
 
-    # ========================================================
-    # DUPLICATE NAME CHECK
-    # ========================================================
+    # Department cannot be moved to another hospital
+    if department.hospital_id != db_department.hospital_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Department hospital cannot be changed"
+        )
 
+    # Check duplicate name
     result = await db.execute(
         select(Department).where(
             Department.name == department.name,
-            Department.hospital_id
-            == db_department.hospital_id,
+            Department.hospital_id == db_department.hospital_id,
             Department.id != department_id
         )
     )
@@ -302,40 +278,33 @@ async def update_department(
     existing = result.scalar_one_or_none()
 
     if existing:
-
         raise HTTPException(
             status_code=400,
             detail="Department already exists in this hospital"
         )
 
-    # ========================================================
-    # UPDATE
-    # ========================================================
-
     db_department.name = department.name
     db_department.description = department.description
     db_department.is_active = department.is_active
 
-    # IMPORTANT:
-    # hospital_id is NOT updated.
-    # Department stays in its original hospital.
+    try:
+        await db.commit()
+        await db.refresh(db_department)
 
-    # ========================================================
-    # SAVE
-    # ========================================================
-
-    await db.commit()
-
-    await db.refresh(db_department)
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(
+            status_code=400,
+            detail="Unable to update department. Check department details."
+        )
 
     return db_department
+
+
 # ============================================================
 # DELETE DEPARTMENT
-#
-# Super Admin      -> Any hospital
-# Hospital Admin   -> Own hospital only
-#
 # Soft Delete
+# Active Doctors / Nurses protection
 # ============================================================
 
 @router.delete(
@@ -344,18 +313,13 @@ async def update_department(
 async def delete_department(
     department_id: int,
     db: DBSessionDep,
-    current_user: User = Depends(
-        require_hospital_admin
-    ),
+    current_user: User = Depends(require_department_admin),
 ):
-
-    # ========================================================
-    # GET DEPARTMENT
-    # ========================================================
 
     result = await db.execute(
         select(Department).where(
-            Department.id == department_id
+            Department.id == department_id,
+            Department.is_active == True
         )
     )
 
@@ -367,24 +331,47 @@ async def delete_department(
             detail="Department not found"
         )
 
-    # ========================================================
-    # HOSPITAL ADMIN
-    # Own hospital only
-    # ========================================================
-
+    # Hospital Admin can delete only own hospital
     if current_user.role_id == 2:
-
         if department.hospital_id != current_user.hospital_id:
-
             raise HTTPException(
                 status_code=403,
                 detail="You can only delete departments from your hospital"
             )
 
-    # ========================================================
-    # SOFT DELETE
-    # ========================================================
+    # Check active doctors
+    doctor_result = await db.execute(
+        select(Doctor.id).where(
+            Doctor.department_id == department_id,
+            Doctor.is_active == True
+        ).limit(1)
+    )
 
+    existing_doctor = doctor_result.scalar_one_or_none()
+
+    if existing_doctor is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot delete department. Active doctors are assigned to it."
+        )
+
+    # Check active nurses
+    nurse_result = await db.execute(
+        select(Nurse.id).where(
+            Nurse.department_id == department_id,
+            Nurse.is_active == True
+        ).limit(1)
+    )
+
+    existing_nurse = nurse_result.scalar_one_or_none()
+
+    if existing_nurse is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot delete department. Active nurses are assigned to it."
+        )
+
+    # Soft delete
     department.is_active = False
 
     await db.commit()

@@ -1,3 +1,4 @@
+
 from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -11,6 +12,8 @@ from app.models.medicine import Medicine
 from app.models.prescription import Prescription
 from app.models.medical_record import MedicalRecord
 from app.models.medicine_dispensing import MedicineDispensing
+from app.models.medicine_stock_transaction import MedicineStockTransaction
+from app.models.pharmacist import Pharmacist
 
 from app.schema.medicine_dispensing import (
     MedicineDispensingCreate,
@@ -22,6 +25,48 @@ router = APIRouter(
     prefix="/api/medicine-dispensing",
     tags=["Medicine Dispensing"],
 )
+
+
+# ============================================================
+# COMMON VALIDATION
+# ============================================================
+
+async def validate_dispensing_user(db, current_user: User):
+
+    if not current_user.is_active:
+        raise HTTPException(
+            status_code=403,
+            detail="Inactive users cannot dispense medicine"
+        )
+
+    if current_user.role_id not in [2, 7]:
+        raise HTTPException(
+            status_code=403,
+            detail="Only Hospital Admin or Pharmacist can dispense medicine"
+        )
+
+    if current_user.hospital_id is None:
+        raise HTTPException(
+            status_code=403,
+            detail="You are not assigned to a hospital"
+        )
+
+    if current_user.role_id == 7:
+
+        result = await db.execute(
+            select(Pharmacist).where(
+                Pharmacist.user_id == current_user.id,
+                Pharmacist.is_active == True
+            )
+        )
+
+        pharmacist = result.scalar_one_or_none()
+
+        if pharmacist is None:
+            raise HTTPException(
+                status_code=403,
+                detail="Active Pharmacist profile not found"
+            )
 
 
 # ============================================================
@@ -37,18 +82,11 @@ async def dispense_medicine(
     db: DBSessionDep,
     current_user: User = Depends(get_current_user),
 ):
-    # --------------------------------------------------------
-    # 1. Only Hospital Admin / Pharmacist
-    # --------------------------------------------------------
 
-    if current_user.role_id not in [2, 7]:
-        raise HTTPException(
-            status_code=403,
-            detail="Only Hospital Admin or Pharmacist can dispense medicine"
-        )
+    await validate_dispensing_user(db, current_user)
 
     # --------------------------------------------------------
-    # 2. Validate quantity
+    # 1. Validate quantity
     # --------------------------------------------------------
 
     if dispensing.quantity <= 0:
@@ -58,7 +96,7 @@ async def dispense_medicine(
         )
 
     # --------------------------------------------------------
-    # 3. Validate dispensing date
+    # 2. Validate dispensing date
     # --------------------------------------------------------
 
     if dispensing.dispensed_date > date.today():
@@ -68,14 +106,16 @@ async def dispense_medicine(
         )
 
     # --------------------------------------------------------
-    # 4. Get prescription
+    # 3. Get and lock prescription
     # --------------------------------------------------------
 
     prescription_result = await db.execute(
-        select(Prescription).where(
+        select(Prescription)
+        .where(
             Prescription.id == dispensing.prescription_id,
             Prescription.is_active == True
         )
+        .with_for_update()
     )
 
     prescription = prescription_result.scalar_one_or_none()
@@ -87,7 +127,7 @@ async def dispense_medicine(
         )
 
     # --------------------------------------------------------
-    # 5. Get medical record
+    # 4. Get medical record
     # --------------------------------------------------------
 
     medical_record_result = await db.execute(
@@ -106,13 +146,14 @@ async def dispense_medicine(
         )
 
     # --------------------------------------------------------
-    # 6. Get patient from medical record
+    # 5. Get patient
     # --------------------------------------------------------
 
     patient_result = await db.execute(
         select(User).where(
             User.id == medical_record.patient_id,
-            User.is_active == True
+            User.is_active == True,
+            User.role_id == 8
         )
     )
 
@@ -121,17 +162,11 @@ async def dispense_medicine(
     if patient is None:
         raise HTTPException(
             status_code=404,
-            detail="Patient not found"
-        )
-
-    if patient.role_id != 8:
-        raise HTTPException(
-            status_code=400,
-            detail="Medical record does not belong to a patient"
+            detail="Active patient not found"
         )
 
     # --------------------------------------------------------
-    # 7. Hospital isolation for patient
+    # 6. Validate patient hospital
     # --------------------------------------------------------
 
     if patient.hospital_id != current_user.hospital_id:
@@ -141,41 +176,48 @@ async def dispense_medicine(
         )
 
     # --------------------------------------------------------
-    # 8. Get medicine
+    # 7. Get medicine with row lock
     # --------------------------------------------------------
 
     medicine_result = await db.execute(
-        select(Medicine).where(
+        select(Medicine)
+        .where(
             Medicine.id == dispensing.medicine_id,
-            Medicine.is_active == True
+            Medicine.is_active == True,
+            Medicine.hospital_id == current_user.hospital_id
         )
+        .with_for_update()
     )
 
     medicine = medicine_result.scalar_one_or_none()
 
     if medicine is None:
+
+        exists_result = await db.execute(
+            select(Medicine.id).where(
+                Medicine.id == dispensing.medicine_id,
+                Medicine.is_active == True
+            )
+        )
+
+        if exists_result.scalar_one_or_none() is not None:
+            raise HTTPException(
+                status_code=403,
+                detail="You can only dispense medicines from your own hospital"
+            )
+
         raise HTTPException(
             status_code=404,
             detail="Medicine not found"
         )
 
     # --------------------------------------------------------
-    # 9. Medicine hospital isolation
-    # --------------------------------------------------------
-
-    if medicine.hospital_id != current_user.hospital_id:
-        raise HTTPException(
-            status_code=403,
-            detail="You can only dispense medicines from your own hospital"
-        )
-
-    # --------------------------------------------------------
-    # 10. Validate medicine matches prescription
+    # 8. Validate prescription medicine
     # --------------------------------------------------------
 
     if (
-        prescription.medicine_name.strip().lower()
-        != medicine.medicine_name.strip().lower()
+        prescription.medicine_name.strip().casefold()
+        != medicine.medicine_name.strip().casefold()
     ):
         raise HTTPException(
             status_code=400,
@@ -183,7 +225,7 @@ async def dispense_medicine(
         )
 
     # --------------------------------------------------------
-    # 11. Check stock
+    # 9. Validate stock
     # --------------------------------------------------------
 
     if dispensing.quantity > medicine.quantity:
@@ -193,38 +235,54 @@ async def dispense_medicine(
         )
 
     # --------------------------------------------------------
-    # 12. Deduct stock
+    # 10. Deduct stock and create records atomically
     # --------------------------------------------------------
 
-    medicine.quantity -= dispensing.quantity
+    try:
 
-    # --------------------------------------------------------
-    # 13. Create dispensing record
-    # --------------------------------------------------------
+        medicine.quantity -= dispensing.quantity
 
-    new_dispensing = MedicineDispensing(
-        prescription_id=dispensing.prescription_id,
-        patient_id=patient.id,
-        medicine_id=dispensing.medicine_id,
-        quantity=dispensing.quantity,
-        dispensed_by=current_user.id,
-        dispensed_date=dispensing.dispensed_date,
-        status="DISPENSED",
-        remarks=dispensing.remarks,
-        is_active=True,
-    )
+        new_dispensing = MedicineDispensing(
+            prescription_id=prescription.id,
+            patient_id=patient.id,
+            medicine_id=medicine.id,
+            quantity=dispensing.quantity,
+            dispensed_by=current_user.id,
+            dispensed_date=dispensing.dispensed_date,
+            status="DISPENSED",
+            remarks=dispensing.remarks,
+            is_active=True,
+        )
 
-    db.add(new_dispensing)
+        db.add(new_dispensing)
 
-    # --------------------------------------------------------
-    # 14. Commit stock + dispensing record together
-    # --------------------------------------------------------
+        # Obtain dispensing ID before creating audit record.
+        await db.flush()
 
-    await db.commit()
+        stock_transaction = MedicineStockTransaction(
+            medicine_id=medicine.id,
+            transaction_type="OUT",
+            quantity=dispensing.quantity,
+            reason=(
+                f"Medicine dispensed against prescription "
+                f"#{prescription.id}; dispensing record "
+                f"#{new_dispensing.id}"
+            ),
+            transaction_date=dispensing.dispensed_date,
+            performed_by=current_user.id,
+            is_active=True,
+        )
 
-    await db.refresh(new_dispensing)
+        db.add(stock_transaction)
 
-    return new_dispensing
+        await db.commit()
+        await db.refresh(new_dispensing)
+
+        return new_dispensing
+
+    except Exception:
+        await db.rollback()
+        raise
 
 
 # ============================================================
@@ -241,17 +299,48 @@ async def get_dispensing_history(
 ):
 
     # --------------------------------------------------------
-    # 1. Role validation
+    # 1. Validate user
     # --------------------------------------------------------
+
+    if not current_user.is_active:
+        raise HTTPException(
+            status_code=403,
+            detail="Inactive users cannot view dispensing history"
+        )
 
     if current_user.role_id not in [1, 2, 7]:
         raise HTTPException(
             status_code=403,
-            detail="Only Admin or Pharmacist can view dispensing history"
+            detail="Only Super Admin, Hospital Admin or Pharmacist can view dispensing history"
         )
 
+    if current_user.role_id in [2, 7]:
+
+        if current_user.hospital_id is None:
+            raise HTTPException(
+                status_code=403,
+                detail="You are not assigned to a hospital"
+            )
+
+        if current_user.role_id == 7:
+
+            pharmacist_result = await db.execute(
+                select(Pharmacist).where(
+                    Pharmacist.user_id == current_user.id,
+                    Pharmacist.is_active == True
+                )
+            )
+
+            pharmacist = pharmacist_result.scalar_one_or_none()
+
+            if pharmacist is None:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Active Pharmacist profile not found"
+                )
+
     # --------------------------------------------------------
-    # 2. Super Admin → all dispensing records
+    # 2. Super Admin - all hospitals
     # --------------------------------------------------------
 
     if current_user.role_id == 1:
@@ -269,7 +358,7 @@ async def get_dispensing_history(
         return result.scalars().all()
 
     # --------------------------------------------------------
-    # 3. Hospital Admin / Pharmacist → own hospital
+    # 3. Hospital Admin / Pharmacist - own hospital
     # --------------------------------------------------------
 
     result = await db.execute(

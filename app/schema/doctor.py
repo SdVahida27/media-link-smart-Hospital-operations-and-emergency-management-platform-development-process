@@ -1,4 +1,5 @@
-from pydantic import BaseModel
+
+from pydantic import BaseModel, Field, ConfigDict
 
 
 # ============================================================
@@ -6,12 +7,24 @@ from pydantic import BaseModel
 # ============================================================
 
 class DoctorBase(BaseModel):
-    user_id: int
-    department_id: int
-    specialization: str
-    qualification: str
-    experience: int
-    consultation_fee: int
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    user_id: int = Field(gt=0)
+    department_id: int = Field(gt=0)
+    specialization: str = Field(
+    min_length=1,
+    max_length=150,
+    pattern=r".*\S.*"
+)
+
+    qualification: str = Field(
+    min_length=1,
+    max_length=200,
+    pattern=r".*\S.*"
+)
+    experience: int = Field(ge=0)
+    consultation_fee: int = Field(ge=0)
 
 
 # ============================================================
@@ -24,22 +37,30 @@ class DoctorCreate(DoctorBase):
 
 # ============================================================
 # UPDATE DOCTOR
-#
-# user_id is intentionally NOT included.
-# A doctor profile must not be transferred
-# to another user during update.
 # ============================================================
-
 class DoctorUpdate(BaseModel):
-    department_id: int
-    specialization: str
-    qualification: str
-    experience: int
-    consultation_fee: int
-    is_active: bool
+    model_config = ConfigDict(
+    str_strip_whitespace=True,
+    extra="forbid"
+)
 
+    department_id: int = Field(gt=0)
 
-# ============================================================
+    specialization: str = Field(
+        min_length=1,
+        max_length=150,
+        pattern=r".*\S.*"
+    )
+
+    qualification: str = Field(
+        min_length=1,
+        max_length=200,
+        pattern=r".*\S.*"
+    )
+
+    experience: int = Field(ge=0)
+    consultation_fee: int = Field(ge=0)
+    # ============================================================
 # RESPONSE
 # ============================================================
 
@@ -47,5 +68,7 @@ class DoctorResponse(DoctorBase):
     id: int
     is_active: bool
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(
+        from_attributes=True,
+        str_strip_whitespace=True
+    )

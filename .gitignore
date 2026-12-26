@@ -132,6 +132,7 @@ celerybeat.pid
 
 # Environments
 .env
+.env.test
 .venv
 env/
 venv/
@@ -196,6 +197,4 @@ data/db/*
 .history
 
 # PROD_CHECK: 
-# Exclude Alembic Versions [Only During Dev]
-alembic/versions/*
 # ----- Custom Ignores:END -----

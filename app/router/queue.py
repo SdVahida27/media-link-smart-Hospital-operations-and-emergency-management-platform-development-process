@@ -1,12 +1,16 @@
+
 from datetime import date
-from app.models.doctor import Doctor
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from app.core.auth import get_current_user
 from app.core.database import DBSessionDep
 
 from app.models.appointment import Appointment
+from app.models.doctor import Doctor
+from app.models.patient import Patient
 from app.models.queue import Queue
 from app.models.user import User
 
@@ -25,6 +29,7 @@ router = APIRouter(
 
 # ============================================================
 # CREATE QUEUE
+# Receptionist -> Own hospital appointments only
 # ============================================================
 
 @router.post("/", response_model=QueueResponse)
@@ -33,11 +38,18 @@ async def create_queue(
     db: DBSessionDep,
     current_user: User = Depends(get_current_user),
 ):
+
     # Only Receptionist
     if current_user.role_id != 5:
         raise HTTPException(
             status_code=403,
             detail="Only Receptionist can create queue"
+        )
+
+    if current_user.hospital_id is None:
+        raise HTTPException(
+            status_code=403,
+            detail="Receptionist is not assigned to a hospital"
         )
 
     # --------------------------------------------------------
@@ -59,13 +71,123 @@ async def create_queue(
             detail="Active appointment not found"
         )
 
+    # Only Pending appointments
+    if appointment.status != "Pending":
+        raise HTTPException(
+            status_code=400,
+            detail="Only pending appointments can enter the queue"
+        )
+
     # --------------------------------------------------------
-    # Check appointment already has queue
+    # Appointment date validation
+    # --------------------------------------------------------
+
+    today = date.today()
+
+    if appointment.appointment_date != today:
+        raise HTTPException(
+            status_code=400,
+            detail="Only today's appointments can enter the queue"
+        )
+
+    # --------------------------------------------------------
+    # Get active patient user
+    # --------------------------------------------------------
+
+    patient_result = await db.execute(
+        select(User).where(
+            User.id == appointment.patient_id,
+            User.role_id == 8,
+            User.is_active == True
+        )
+    )
+
+    patient_user = patient_result.scalar_one_or_none()
+
+    if patient_user is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Active patient not found"
+        )
+
+    # --------------------------------------------------------
+    # Check active patient profile
+    # --------------------------------------------------------
+
+    profile_result = await db.execute(
+        select(Patient).where(
+            Patient.user_id == patient_user.id,
+            Patient.is_active == True
+        )
+    )
+
+    patient_profile = profile_result.scalar_one_or_none()
+
+    if patient_profile is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Active patient profile not found"
+        )
+
+    # --------------------------------------------------------
+    # Get active doctor
+    # --------------------------------------------------------
+
+    doctor_result = await db.execute(
+        select(Doctor).where(
+            Doctor.id == appointment.doctor_id,
+            Doctor.is_active == True
+        )
+    )
+
+    doctor = doctor_result.scalar_one_or_none()
+
+    if doctor is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Active doctor not found"
+        )
+
+    # --------------------------------------------------------
+    # Get active doctor user
+    # --------------------------------------------------------
+
+    doctor_user_result = await db.execute(
+        select(User).where(
+            User.id == doctor.user_id,
+            User.role_id == 3,
+            User.is_active == True
+        )
+    )
+
+    doctor_user = doctor_user_result.scalar_one_or_none()
+
+    if doctor_user is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Active doctor user not found"
+        )
+
+    # --------------------------------------------------------
+    # Hospital validation
+    # --------------------------------------------------------
+
+    if (
+        patient_user.hospital_id != doctor_user.hospital_id
+        or patient_user.hospital_id != current_user.hospital_id
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="You can create queues only for appointments from your hospital"
+        )
+
+    # --------------------------------------------------------
+    # Check appointment already has a queue
     # --------------------------------------------------------
 
     existing_result = await db.execute(
         select(Queue).where(
-            Queue.appointment_id == queue_data.appointment_id
+            Queue.appointment_id == appointment.id
         )
     )
 
@@ -78,20 +200,14 @@ async def create_queue(
         )
 
     # --------------------------------------------------------
-    # Today's date
-    # --------------------------------------------------------
-
-    today = date.today()
-
-    # --------------------------------------------------------
-    # Get today's active queues for this doctor
+    # Get today's queues for this doctor
+    # Include inactive records to avoid reusing old tokens
     # --------------------------------------------------------
 
     token_result = await db.execute(
         select(Queue).where(
             Queue.queue_date == today,
-            Queue.doctor_id == appointment.doctor_id,
-            Queue.is_active == True
+            Queue.doctor_id == appointment.doctor_id
         )
     )
 
@@ -125,25 +241,52 @@ async def create_queue(
 
     db.add(queue)
 
-    await db.commit()
-    await db.refresh(queue)
+    # --------------------------------------------------------
+    # Handle concurrent duplicate token creation
+    # --------------------------------------------------------
+
+    try:
+        await db.commit()
+        await db.refresh(queue)
+
+    except IntegrityError:
+        await db.rollback()
+
+        raise HTTPException(
+            status_code=409,
+            detail="Queue token conflict. Please try again."
+        )
 
     return queue
+
+# ============================================================
+# GET ALL QUEUES
+# ============================================================
+
 @router.get("/", response_model=list[QueueResponse])
 async def get_all_queues(
     db: DBSessionDep,
     current_user: User = Depends(get_current_user),
 ):
-    # Super Admin → all active queues
+
+    # --------------------------------------------------------
+    # Super Admin -> All active queues
+    # --------------------------------------------------------
+
     if current_user.role_id == 1:
+
         result = await db.execute(
             select(Queue).where(
                 Queue.is_active == True
             )
         )
 
-    # Receptionist → queues from own hospital
+    # --------------------------------------------------------
+    # Receptionist -> Own hospital queues
+    # --------------------------------------------------------
+
     elif current_user.role_id == 5:
+
         result = await db.execute(
             select(Queue)
             .join(User, Queue.patient_id == User.id)
@@ -153,22 +296,44 @@ async def get_all_queues(
             )
         )
 
-    # Doctor → only own queues
+    # --------------------------------------------------------
+    # Doctor -> Own queues
+    # --------------------------------------------------------
+
     elif current_user.role_id == 3:
+
+        result = await db.execute(
+            select(Queue)
+            .join(Doctor, Queue.doctor_id == Doctor.id)
+            .where(
+                Queue.is_active == True,
+                Doctor.user_id == current_user.id
+            )
+        )
+
+    # --------------------------------------------------------
+    # Patient -> Own queues
+    # --------------------------------------------------------
+
+    elif current_user.role_id == 8:
+
         result = await db.execute(
             select(Queue).where(
                 Queue.is_active == True,
-                Queue.doctor_id == current_user.id
+                Queue.patient_id == current_user.id
             )
         )
 
     else:
+
         raise HTTPException(
             status_code=403,
             detail="You are not authorized to view queues"
         )
 
     return result.scalars().all()
+
+
 # ============================================================
 # GET QUEUE BY ID
 # ============================================================
@@ -181,7 +346,7 @@ async def get_queue_by_id(
 ):
 
     # --------------------------------------------------------
-    # Get queue + patient hospital
+    # Get queue and patient hospital
     # --------------------------------------------------------
 
     result = await db.execute(
@@ -214,7 +379,7 @@ async def get_queue_by_id(
         return queue
 
     # --------------------------------------------------------
-    # Receptionist → same hospital
+    # Receptionist -> Same hospital
     # --------------------------------------------------------
 
     if current_user.role_id == 5:
@@ -228,7 +393,7 @@ async def get_queue_by_id(
         return queue
 
     # --------------------------------------------------------
-    # Doctor → own queues
+    # Doctor -> Own queues
     # --------------------------------------------------------
 
     if current_user.role_id == 3:
@@ -254,7 +419,7 @@ async def get_queue_by_id(
         return doctor_queue
 
     # --------------------------------------------------------
-    # Patient → own queue
+    # Patient -> Own queue
     # --------------------------------------------------------
 
     if current_user.role_id == 8:
@@ -275,6 +440,9 @@ async def get_queue_by_id(
         status_code=403,
         detail="You are not authorized to view queues"
     )
+
+
+
 # ============================================================
 # UPDATE QUEUE STATUS
 # ============================================================
@@ -288,7 +456,7 @@ async def update_queue(
 ):
 
     # --------------------------------------------------------
-    # Get queue
+    # Get queue and patient hospital
     # --------------------------------------------------------
 
     result = await db.execute(
@@ -326,7 +494,6 @@ async def update_queue(
     }
 
     if queue_data.status is not None:
-
         if queue_data.status not in allowed_statuses:
             raise HTTPException(
                 status_code=400,
@@ -341,7 +508,7 @@ async def update_queue(
         pass
 
     # --------------------------------------------------------
-    # Receptionist → same hospital
+    # Receptionist -> Same hospital
     # --------------------------------------------------------
 
     elif current_user.role_id == 5:
@@ -353,7 +520,7 @@ async def update_queue(
             )
 
     # --------------------------------------------------------
-    # Doctor → own queue
+    # Doctor -> Own queue
     # --------------------------------------------------------
 
     elif current_user.role_id == 3:
@@ -379,24 +546,19 @@ async def update_queue(
                 detail="You are not authorized to update this queue"
             )
 
-    # --------------------------------------------------------
-    # Other roles
-    # --------------------------------------------------------
-
     else:
+
         raise HTTPException(
             status_code=403,
             detail="You are not authorized to update queues"
         )
 
     # --------------------------------------------------------
-    # Update fields
+    # Update status
     # --------------------------------------------------------
 
-    update_data = queue_data.model_dump(exclude_unset=True)
-
-    for field, value in update_data.items():
-        setattr(queue, field, value)
+    if queue_data.status is not None:
+        queue.status = queue_data.status
 
     await db.commit()
     await db.refresh(queue)
@@ -413,10 +575,7 @@ async def delete_queue(
     current_user: User = Depends(get_current_user),
 ):
 
-    # --------------------------------------------------------
-    # Get active queue + patient hospital
-    # --------------------------------------------------------
-
+    # Get active queue and patient hospital
     result = await db.execute(
         select(
             Queue,
@@ -439,17 +598,11 @@ async def delete_queue(
 
     queue, patient_hospital_id = row
 
-    # --------------------------------------------------------
     # Super Admin
-    # --------------------------------------------------------
-
     if current_user.role_id == 1:
         pass
 
-    # --------------------------------------------------------
-    # Receptionist → same hospital
-    # --------------------------------------------------------
-
+    # Receptionist -> Same hospital
     elif current_user.role_id == 5:
 
         if patient_hospital_id != current_user.hospital_id:
@@ -458,10 +611,7 @@ async def delete_queue(
                 detail="You are not authorized to delete this queue"
             )
 
-    # --------------------------------------------------------
-    # Doctor → own queue
-    # --------------------------------------------------------
-
+    # Doctor -> Own queue
     elif current_user.role_id == 3:
 
         doctor_result = await db.execute(
@@ -485,24 +635,19 @@ async def delete_queue(
                 detail="You are not authorized to delete this queue"
             )
 
-    # --------------------------------------------------------
-    # Other roles
-    # --------------------------------------------------------
-
     else:
         raise HTTPException(
             status_code=403,
             detail="You are not authorized to delete queues"
         )
 
-    # --------------------------------------------------------
-    # Soft delete
-    # --------------------------------------------------------
-
+        # Soft delete
+    queue_id = queue.id
     queue.is_active = False
 
     await db.commit()
 
     return {
-        "message": "Queue deleted successfully"
+        "message": "Queue deleted successfully",
+        "queue_id": queue_id
     }

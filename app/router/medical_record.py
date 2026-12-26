@@ -1,5 +1,7 @@
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from app.core.auth import (
     get_current_user,
@@ -25,47 +27,40 @@ router = APIRouter(
     tags=["Medical Records"],
 )
 
+
 # ============================================================
 # CREATE MEDICAL RECORD
 # Doctor only
-#
-# Doctor can create a record only:
-# 1. For himself
-# 2. For his own appointment
-# 3. For the patient in that appointment
+# Only for own active, completed appointments
 # ============================================================
 
-@router.post(
-    "/",
-    response_model=MedicalRecordResponse
-)
+@router.post("/", response_model=MedicalRecordResponse)
 async def create_medical_record(
     record: MedicalRecordCreate,
     db: DBSessionDep,
     current_user: User = Depends(require_doctor),
 ):
 
-    # ========================================================
-    # Get logged-in doctor's profile
-    # ========================================================
+    if not current_user.is_active:
+        raise HTTPException(
+            status_code=403,
+            detail="Inactive users cannot create medical records"
+        )
 
+    # Get active doctor profile
     doctor_result = await db.execute(
         select(Doctor).where(
-            Doctor.user_id == current_user.id
+            Doctor.user_id == current_user.id,
+            Doctor.is_active == True
         )
     )
-
     doctor = doctor_result.scalar_one_or_none()
 
     if doctor is None:
         raise HTTPException(
             status_code=404,
-            detail="Doctor profile not found"
+            detail="Active doctor profile not found"
         )
-
-    # ========================================================
-    # Doctor can use only his own doctor_id
-    # ========================================================
 
     if record.doctor_id != doctor.id:
         raise HTTPException(
@@ -73,16 +68,12 @@ async def create_medical_record(
             detail="You can only create medical records for yourself"
         )
 
-    # ========================================================
-    # Check appointment
-    # ========================================================
-
+    # Get appointment
     appointment_result = await db.execute(
         select(Appointment).where(
             Appointment.id == record.appointment_id
         )
     )
-
     appointment = appointment_result.scalar_one_or_none()
 
     if appointment is None:
@@ -91,9 +82,17 @@ async def create_medical_record(
             detail="Appointment not found"
         )
 
-    # ========================================================
-    # Appointment must belong to logged-in doctor
-    # ========================================================
+    if not appointment.is_active:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot create a medical record for an inactive appointment"
+        )
+
+    if appointment.status != "Completed":
+        raise HTTPException(
+            status_code=400,
+            detail="Medical records can only be created for completed appointments"
+        )
 
     if appointment.doctor_id != doctor.id:
         raise HTTPException(
@@ -101,23 +100,55 @@ async def create_medical_record(
             detail="You can only create records for your own appointments"
         )
 
-    # ========================================================
-    # Patient must belong to appointment
-    # ========================================================
-
     if appointment.patient_id != record.patient_id:
         raise HTTPException(
             status_code=400,
             detail="Patient does not belong to this appointment"
         )
 
-    # ========================================================
-    # Create Medical Record
-    # ========================================================
+    # Verify patient account
+    patient_result = await db.execute(
+        select(User).where(
+            User.id == appointment.patient_id,
+            User.is_active == True,
+            User.role_id == 8
+        )
+    )
+    patient = patient_result.scalar_one_or_none()
+
+    if patient is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Active patient not found"
+        )
+
+    # Verify doctor and patient belong to same hospital
+    if (
+        current_user.hospital_id is None
+        or patient.hospital_id != current_user.hospital_id
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Patient and doctor must belong to the same hospital"
+        )
+
+    # Prevent duplicate medical records
+    existing_result = await db.execute(
+        select(MedicalRecord).where(
+            MedicalRecord.appointment_id == appointment.id
+        )
+    )
+    existing_record = existing_result.scalar_one_or_none()
+
+    if existing_record is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="A medical record already exists for this appointment"
+        )
 
     new_record = MedicalRecord(
-        appointment_id=record.appointment_id,
-        patient_id=record.patient_id,
+        appointment_id=appointment.id,
+        patient_id=patient.id,
         doctor_id=doctor.id,
         symptoms=record.symptoms,
         diagnosis=record.diagnosis,
@@ -125,39 +156,40 @@ async def create_medical_record(
         notes=record.notes,
     )
 
-    db.add(new_record)
+    try:
+        db.add(new_record)
+        await db.commit()
+        await db.refresh(new_record)
 
-    await db.commit()
-    await db.refresh(new_record)
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="A medical record could not be created because of a database constraint"
+        )
 
     return new_record
+
+
 # ============================================================
-# GET MEDICAL RECORDS
-#
-# Super Admin      -> All hospitals
-# Hospital Admin   -> Own hospital
-# Doctor           -> Own records
-# Nurse            -> Own hospital
-#
-# Only ACTIVE records are returned
+# GET ALL MEDICAL RECORDS
+# Super Admin -> All hospitals
+# Hospital Admin / Nurse -> Own hospital
+# Doctor -> Own records
+# Only active records
 # ============================================================
 
-@router.get(
-    "/",
-    response_model=list[MedicalRecordResponse]
-)
+@router.get("/", response_model=list[MedicalRecordResponse])
 async def get_all_medical_records(
     db: DBSessionDep,
-    current_user: User = Depends(
-        require_medical_record_viewer
-    ),
+    current_user: User = Depends(require_medical_record_viewer),
 ):
 
-    # ========================================================
-    # SUPER ADMIN
-    # role_id = 1
-    # Can see active records from all hospitals
-    # ========================================================
+    if not current_user.is_active:
+        raise HTTPException(
+            status_code=403,
+            detail="Inactive users cannot access medical records"
+        )
 
     if current_user.role_id == 1:
 
@@ -167,26 +199,20 @@ async def get_all_medical_records(
             )
         )
 
-    # ========================================================
-    # DOCTOR
-    # role_id = 3
-    # Can see ONLY his/her own active records
-    # ========================================================
-
     elif current_user.role_id == 3:
 
         doctor_result = await db.execute(
             select(Doctor).where(
-                Doctor.user_id == current_user.id
+                Doctor.user_id == current_user.id,
+                Doctor.is_active == True
             )
         )
-
         doctor = doctor_result.scalar_one_or_none()
 
         if doctor is None:
             raise HTTPException(
                 status_code=404,
-                detail="Doctor profile not found"
+                detail="Active doctor profile not found"
             )
 
         result = await db.execute(
@@ -196,14 +222,13 @@ async def get_all_medical_records(
             )
         )
 
-    # ========================================================
-    # HOSPITAL ADMIN / NURSE
-    # role_id = 2 / 4
-    #
-    # Only active records from their hospital
-    # ========================================================
-
     else:
+
+        if current_user.hospital_id is None:
+            raise HTTPException(
+                status_code=403,
+                detail="Hospital assignment not found"
+            )
 
         result = await db.execute(
             select(MedicalRecord)
@@ -221,64 +246,49 @@ async def get_all_medical_records(
             )
         )
 
-    records = result.scalars().all()
+    return result.scalars().all()
 
-    return records
+
 # ============================================================
 # GET MEDICAL RECORD BY ID
-#
-# Super Admin       -> Any hospital
-# Hospital Admin    -> Own hospital
-# Doctor            -> Own medical records only
-# Nurse             -> Own hospital
-# Patient           -> Own records only
+# Super Admin -> Any hospital
+# Hospital Admin / Nurse -> Own hospital
+# Doctor -> Own records
+# Patient -> Own records
+# Only active records
 # ============================================================
 
-@router.get(
-    "/{record_id}",
-    response_model=MedicalRecordResponse
-)
+@router.get("/{record_id}", response_model=MedicalRecordResponse)
 async def get_medical_record(
     record_id: int,
     db: DBSessionDep,
-    current_user: User = Depends(
-        get_current_user
-    ),
+    current_user: User = Depends(get_current_user),
 ):
 
-    # ========================================================
-    # Get Medical Record
-    # ========================================================
+    if not current_user.is_active:
+        raise HTTPException(
+            status_code=403,
+            detail="Inactive users cannot access medical records"
+        )
 
     result = await db.execute(
         select(MedicalRecord).where(
-            MedicalRecord.id == record_id
+            MedicalRecord.id == record_id,
+            MedicalRecord.is_active == True
         )
     )
-
     record = result.scalar_one_or_none()
 
     if record is None:
         raise HTTPException(
             status_code=404,
-            detail="Medical Record not found"
+            detail="Active medical record not found"
         )
-
-    # ========================================================
-    # SUPER ADMIN
-    # role_id = 1
-    # Can access any hospital's record
-    # ========================================================
 
     if current_user.role_id == 1:
         return record
 
-    # ========================================================
-    # PATIENT
-    # role_id = 8
-    # Can access ONLY own records
-    # ========================================================
-
+    # Patient
     if current_user.role_id == 8:
 
         if record.patient_id != current_user.id:
@@ -289,16 +299,12 @@ async def get_medical_record(
 
         return record
 
-    # ========================================================
-    # Get Doctor who created the medical record
-    # ========================================================
-
+    # Get associated doctor
     doctor_result = await db.execute(
         select(Doctor).where(
             Doctor.id == record.doctor_id
         )
     )
-
     doctor = doctor_result.scalar_one_or_none()
 
     if doctor is None:
@@ -307,16 +313,11 @@ async def get_medical_record(
             detail="Doctor not found"
         )
 
-    # ========================================================
-    # Get Doctor's User
-    # ========================================================
-
     doctor_user_result = await db.execute(
         select(User).where(
             User.id == doctor.user_id
         )
     )
-
     doctor_user = doctor_user_result.scalar_one_or_none()
 
     if doctor_user is None:
@@ -325,30 +326,23 @@ async def get_medical_record(
             detail="Doctor user not found"
         )
 
-    # ========================================================
-    # DOCTOR
-    # role_id = 3
-    # Can access ONLY his/her own records
-    # ========================================================
-
+    # Doctor
     if current_user.role_id == 3:
 
-        # Get logged-in doctor's profile
         current_doctor_result = await db.execute(
             select(Doctor).where(
-                Doctor.user_id == current_user.id
+                Doctor.user_id == current_user.id,
+                Doctor.is_active == True
             )
         )
-
         current_doctor = current_doctor_result.scalar_one_or_none()
 
         if current_doctor is None:
             raise HTTPException(
                 status_code=404,
-                detail="Doctor profile not found"
+                detail="Active doctor profile not found"
             )
 
-        # Record belongs to another doctor
         if record.doctor_id != current_doctor.id:
             raise HTTPException(
                 status_code=403,
@@ -357,14 +351,14 @@ async def get_medical_record(
 
         return record
 
-    # ========================================================
-    # HOSPITAL ADMIN / NURSE
-    #
-    # role_id = 2 / 4
-    # Can access records from their hospital
-    # ========================================================
-
+    # Hospital Admin / Nurse
     if current_user.role_id in [2, 4]:
+
+        if current_user.hospital_id is None:
+            raise HTTPException(
+                status_code=403,
+                detail="Hospital assignment not found"
+            )
 
         if doctor_user.hospital_id != current_user.hospital_id:
             raise HTTPException(
@@ -374,26 +368,19 @@ async def get_medical_record(
 
         return record
 
-    # ========================================================
-    # OTHER ROLES
-    # ========================================================
-
     raise HTTPException(
         status_code=403,
         detail="You are not authorized to access this medical record"
     )
+
+
 # ============================================================
 # UPDATE MEDICAL RECORD
 # Doctor only
-#
-# Doctor can update ONLY his own medical record.
-# appointment_id, patient_id, doctor_id cannot be changed.
+# Only own active records
 # ============================================================
 
-@router.put(
-    "/{record_id}",
-    response_model=MedicalRecordResponse
-)
+@router.put("/{record_id}", response_model=MedicalRecordResponse)
 async def update_medical_record(
     record_id: int,
     record: MedicalRecordUpdate,
@@ -401,45 +388,39 @@ async def update_medical_record(
     current_user: User = Depends(require_doctor),
 ):
 
-    # ========================================================
-    # Get logged-in doctor's profile
-    # ========================================================
+    if not current_user.is_active:
+        raise HTTPException(
+            status_code=403,
+            detail="Inactive users cannot update medical records"
+        )
 
     doctor_result = await db.execute(
         select(Doctor).where(
-            Doctor.user_id == current_user.id
+            Doctor.user_id == current_user.id,
+            Doctor.is_active == True
         )
     )
-
     doctor = doctor_result.scalar_one_or_none()
 
     if doctor is None:
         raise HTTPException(
             status_code=404,
-            detail="Doctor profile not found"
+            detail="Active doctor profile not found"
         )
-
-    # ========================================================
-    # Get Medical Record
-    # ========================================================
 
     result = await db.execute(
         select(MedicalRecord).where(
-            MedicalRecord.id == record_id
+            MedicalRecord.id == record_id,
+            MedicalRecord.is_active == True
         )
     )
-
     db_record = result.scalar_one_or_none()
 
     if db_record is None:
         raise HTTPException(
             status_code=404,
-            detail="Medical Record not found"
+            detail="Active medical record not found"
         )
-
-    # ========================================================
-    # Doctor ownership check
-    # ========================================================
 
     if db_record.doctor_id != doctor.id:
         raise HTTPException(
@@ -447,49 +428,43 @@ async def update_medical_record(
             detail="You can only update your own medical records"
         )
 
-    # ========================================================
-    # Update ONLY editable fields
-    # ========================================================
+    update_data = record.model_dump(exclude_unset=True)
 
-    update_data = record.model_dump(
-        exclude_unset=True
-    )
-
-    allowed_fields = {
-        "symptoms",
-        "diagnosis",
-        "treatment",
-        "notes",
-        "is_active",
-    }
+    if not update_data:
+        raise HTTPException(
+            status_code=400,
+            detail="No update fields provided"
+        )
 
     for key, value in update_data.items():
+        setattr(db_record, key, value)
+    try:
+        await db.commit()
+        await db.refresh(db_record)
 
-        if key in allowed_fields:
-            setattr(
-                db_record,
-                key,
-                value
-            )
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Medical record update failed due to a database constraint"
+        )
 
-    # ========================================================
-    # Save
-    # ========================================================
-
-    await db.commit()
-    await db.refresh(db_record)
+    except Exception:
+        await db.rollback()
+        raise
 
     return db_record
+
+
+
 # ============================================================
 # DELETE MEDICAL RECORD
-# Doctor + Hospital Admin
-#
-# Hospital restriction also applied
+# Doctor -> Own records
+# Hospital Admin -> Own hospital
+# Soft delete only
 # ============================================================
 
-@router.delete(
-    "/{record_id}"
-)
+@router.delete("/{record_id}")
 async def delete_medical_record(
     record_id: int,
     db: DBSessionDep,
@@ -497,77 +472,104 @@ async def delete_medical_record(
         require_doctor_or_hospital_admin
     ),
 ):
+
+    if not current_user.is_active:
+        raise HTTPException(
+            status_code=403,
+            detail="Inactive users cannot delete medical records"
+        )
+
     result = await db.execute(
         select(MedicalRecord).where(
-            MedicalRecord.id == record_id
+            MedicalRecord.id == record_id,
+            MedicalRecord.is_active == True
         )
     )
-
     db_record = result.scalar_one_or_none()
 
     if db_record is None:
         raise HTTPException(
             status_code=404,
-            detail="Medical Record not found"
+            detail="Active medical record not found"
         )
 
-    # Hospital Admin → check hospital
+    doctor_result = await db.execute(
+        select(Doctor).where(
+            Doctor.id == db_record.doctor_id
+        )
+    )
+    doctor = doctor_result.scalar_one_or_none()
+
+    if doctor is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Doctor not found"
+        )
+
+    # Hospital Admin
     if current_user.role_id == 2:
-
-        doctor_result = await db.execute(
-            select(Doctor).where(
-                Doctor.id == db_record.doctor_id
-            )
-        )
-
-        doctor = doctor_result.scalar_one_or_none()
-
-        if doctor is None:
-            raise HTTPException(
-                status_code=404,
-                detail="Doctor not found"
-            )
 
         doctor_user_result = await db.execute(
             select(User).where(
                 User.id == doctor.user_id
             )
         )
-
         doctor_user = doctor_user_result.scalar_one_or_none()
 
-        if doctor_user.hospital_id != current_user.hospital_id:
+        if doctor_user is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Doctor user not found"
+            )
+
+        if (
+            current_user.hospital_id is None
+            or doctor_user.hospital_id != current_user.hospital_id
+        ):
             raise HTTPException(
                 status_code=403,
                 detail="You can only delete records from your hospital"
             )
 
-    # Doctor → own records only
-    if current_user.role_id == 3:
+    # Doctor
+    elif current_user.role_id == 3:
 
-        doctor_result = await db.execute(
+        current_doctor_result = await db.execute(
             select(Doctor).where(
-                Doctor.user_id == current_user.id
+                Doctor.user_id == current_user.id,
+                Doctor.is_active == True
             )
         )
+        current_doctor = current_doctor_result.scalar_one_or_none()
 
-        doctor = doctor_result.scalar_one_or_none()
-
-        if doctor is None:
+        if current_doctor is None:
             raise HTTPException(
                 status_code=404,
-                detail="Doctor profile not found"
+                detail="Active doctor profile not found"
             )
 
-        if db_record.doctor_id != doctor.id:
+        if db_record.doctor_id != current_doctor.id:
             raise HTTPException(
                 status_code=403,
                 detail="You can only delete your own medical records"
             )
 
+    # Soft delete for BOTH Doctor and Hospital Admin
     db_record.is_active = False
 
-    await db.commit()
+    try:
+        await db.commit()
+
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Medical record deletion failed due to a database constraint"
+        )
+
+    except Exception:
+        await db.rollback()
+        raise
 
     return {
         "message": "Medical Record deleted successfully"
