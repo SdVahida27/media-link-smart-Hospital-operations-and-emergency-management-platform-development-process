@@ -1,4 +1,4 @@
-﻿# MedLink - Smart Hospital Operations and Emergency Management Platform
+# MedLink - Smart Hospital Operations and Emergency Management Platform
 
 MedLink is a hospital management platform designed to simplify hospital operations, improve coordination between healthcare staff, and manage patient-related workflows through a centralized system.
 
@@ -61,27 +61,27 @@ Hospital-level users are restricted to accessing data belonging to their respect
 
 ```text
 MedLink/
-â”‚
-â”œâ”€â”€ alembic/
-â”‚   â””â”€â”€ versions/          # Database migration files
-â”‚
-â”œâ”€â”€ app/
-â”‚   â”œâ”€â”€ core/              # Core configuration and database
-â”‚   â”œâ”€â”€ job/               # Background jobs
-â”‚   â”œâ”€â”€ models/            # SQLAlchemy models
-â”‚   â”œâ”€â”€ router/            # API endpoints
-â”‚   â””â”€â”€ schema/            # Pydantic schemas
-â”‚
-â”œâ”€â”€ tests/                 # Automated tests
-â”‚
-â”œâ”€â”€ .env.sample            # Environment variable template
-â”œâ”€â”€ .gitignore
-â”œâ”€â”€ alembic.ini
-â”œâ”€â”€ Dockerfile
-â”œâ”€â”€ docker-compose.yml
-â”œâ”€â”€ pyproject.toml
-â”œâ”€â”€ requirements.txt
-â””â”€â”€ README.md
+
+    alembic/
+        versions/          # Database migration files
+
+    app/
+        core/              # Core configuration and database
+        job/               # Background jobs
+        models/            # SQLAlchemy models
+        router/            # API endpoints
+        schema/            # Pydantic schemas
+
+    tests/                 # Automated tests
+
+    .env.sample            # Environment variable template
+    .gitignore
+    alembic.ini
+    Dockerfile
+    docker-compose.yml
+    pyproject.toml
+    requirements.txt
+    README.md
 ```
 
 ## Prerequisites
@@ -164,7 +164,7 @@ FastAPI provides interactive API documentation through Swagger UI.
 Open:
 
 ```text
-http://127.0.0.1:8001/api/docs
+http://127.0.0.1:8001/docs
 ```
 
 Use Swagger UI to explore endpoints and test API requests.
@@ -215,4 +215,5 @@ alembic upgrade head
 ## License
 
 This project includes an MIT License. Refer to the [LICENSE](LICENSE) file for details.
+
 
