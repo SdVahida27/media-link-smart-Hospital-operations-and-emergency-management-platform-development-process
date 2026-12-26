@@ -795,21 +795,11 @@ async def update_doctor(
                 detail="You can only update doctors from your hospital"
             )
 
-    elif current_user.role_id == 3:
-        # # Doctor can update own profile only.
-        if doctor.user_id != current_user.id:
-            raise HTTPException(
-                status_code=403,
-                detail="You can only update your own doctor profile"
-            )
-
-
     else:
         raise HTTPException(
             status_code=403,
-            detail="You are not authorized to update doctor profiles"
+            detail="Only Super Admin and Hospital Admin can update doctor profiles"
         )
-
     # ========================================================
     # GET DEPARTMENT
     # ========================================================
