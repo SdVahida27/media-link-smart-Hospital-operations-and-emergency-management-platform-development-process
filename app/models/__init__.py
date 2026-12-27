@@ -20,6 +20,7 @@ from app.models.room import Room
 from app.models.bed import Bed
 from app.models.admission import Admission
 from app.models.hospital_navigation_path import HospitalNavigationPath
+from app.models.nursing_note import NursingNote
 
 # Additional models
 from app.models.hospital_location import HospitalLocation
@@ -61,6 +62,7 @@ __all__ = [
     "MedicineReorderReceipt",
     "Notification",
     "PatientVitals",
+    "NursingNote",
 ]
 
 from app.models.patient_vitals import PatientVitals
