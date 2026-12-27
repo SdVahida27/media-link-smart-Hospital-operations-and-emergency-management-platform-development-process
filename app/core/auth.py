@@ -1,3 +1,4 @@
+
 from fastapi import Depends, HTTPException
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy import select
@@ -6,10 +7,15 @@ from app.core.database import DBSessionDep
 from app.core.security import decode_access_token
 from app.models.user import User
 
+
 oauth2_scheme = OAuth2PasswordBearer(
     tokenUrl="/api/auth/login"
 )
 
+
+# ========================================================
+# GET CURRENT USER
+# ========================================================
 
 async def get_current_user(
     token: str = Depends(oauth2_scheme),
@@ -25,6 +31,12 @@ async def get_current_user(
 
     email = payload.get("sub")
 
+    if not email:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid token payload"
+        )
+
     result = await db.execute(
         select(User).where(User.email == email)
     )
@@ -37,7 +49,19 @@ async def get_current_user(
             detail="User not found"
         )
 
+    # SECURITY CHECK: Block inactive users
+    if not current_user.is_active:
+        raise HTTPException(
+            status_code=403,
+            detail="Inactive user account"
+        )
+
     return current_user
+
+
+# ========================================================
+# SUPER ADMIN
+# ========================================================
 
 async def require_super_admin(
     current_user: User = Depends(get_current_user),
@@ -47,8 +71,13 @@ async def require_super_admin(
             status_code=403,
             detail="Only Super Admin can access this resource"
         )
+
     return current_user
 
+
+# ========================================================
+# HOSPITAL ADMIN
+# ========================================================
 
 async def require_hospital_admin(
     current_user: User = Depends(get_current_user),
@@ -58,8 +87,13 @@ async def require_hospital_admin(
             status_code=403,
             detail="Only Hospital Admin can access this resource"
         )
+
     return current_user
 
+
+# ========================================================
+# DOCTOR
+# ========================================================
 
 async def require_doctor(
     current_user: User = Depends(get_current_user),
@@ -69,7 +103,14 @@ async def require_doctor(
             status_code=403,
             detail="Only Doctor can access this resource"
         )
+
     return current_user
+
+
+# ========================================================
+# NURSE
+# ========================================================
+
 async def require_nurse(
     current_user: User = Depends(get_current_user),
 ):
@@ -82,6 +123,10 @@ async def require_nurse(
     return current_user
 
 
+# ========================================================
+# PATIENT
+# ========================================================
+
 async def require_patient(
     current_user: User = Depends(get_current_user),
 ):
@@ -90,7 +135,14 @@ async def require_patient(
             status_code=403,
             detail="Only Patient can access this resource"
         )
+
     return current_user
+
+
+# ========================================================
+# DOCTOR OR HOSPITAL ADMIN
+# ========================================================
+
 async def require_doctor_or_hospital_admin(
     current_user: User = Depends(get_current_user),
 ):
@@ -101,23 +153,35 @@ async def require_doctor_or_hospital_admin(
         )
 
     return current_user
+
+
+# ========================================================
+# MEDICAL RECORD VIEWER
+# ========================================================
+
 async def require_medical_record_viewer(
     current_user: User = Depends(get_current_user),
 ):
     if current_user.role_id not in [1, 2, 3, 4]:
         raise HTTPException(
             status_code=403,
-            detail="Only Super Admin, Hospital Admin, Doctor, or Nurse can access medical records",
+            detail="Only Super Admin, Hospital Admin, Doctor, or Nurse can access medical records"
         )
 
     return current_user
+
+
+# ========================================================
+# PRESCRIPTION VIEWER
+# ========================================================
+
 async def require_prescription_viewer(
     current_user: User = Depends(get_current_user),
 ):
     if current_user.role_id not in [1, 2, 3, 4, 7, 8]:
         raise HTTPException(
             status_code=403,
-            detail="You are not authorized to access prescriptions",
+            detail="You are not authorized to access prescriptions"
         )
 
     return current_user

@@ -1,5 +1,11 @@
+
+from datetime import timedelta
+from uuid import uuid4
+
 from fastapi import APIRouter, HTTPException, Depends
 from sqlalchemy import select
+from fastapi.security import OAuth2PasswordRequestForm
+
 from app.core.auth import (
     get_current_user,
     require_super_admin,
@@ -7,10 +13,6 @@ from app.core.auth import (
     require_doctor,
     require_patient,
 )
-from app.schema.user import UserResponse
-from fastapi.security import OAuth2PasswordRequestForm
-
-
 
 from app.core.database import DBSessionDep
 from app.core.security import (
@@ -19,7 +21,9 @@ from app.core.security import (
     create_access_token,
     decode_access_token,
 )
+
 from app.models.user import User
+from app.schema.user import UserResponse
 from app.schema.auth import (
     RegisterRequest,
     TokenResponse,
@@ -28,20 +32,22 @@ from app.schema.auth import (
     ResetPasswordRequest,
 )
 
+
 router = APIRouter(
     prefix="/api/auth",
     tags=["Authentication"]
 )
 
 
+# ========================================================
+# REGISTER
+# ========================================================
 
-# Register
 @router.post("/register")
 async def register(
     user: RegisterRequest,
     db: DBSessionDep
 ):
-    # Check if email already exists
     result = await db.execute(
         select(User).where(User.email == user.email)
     )
@@ -76,7 +82,10 @@ async def register(
     }
 
 
-# Login
+# ========================================================
+# LOGIN
+# ========================================================
+
 @router.post("/login", response_model=TokenResponse)
 async def login(
     db: DBSessionDep,
@@ -103,6 +112,12 @@ async def login(
             detail="Invalid email or password"
         )
 
+    if not db_user.is_active:
+        raise HTTPException(
+            status_code=403,
+            detail="Inactive user account"
+        )
+
     access_token = create_access_token(
         data={"sub": db_user.email}
     )
@@ -111,7 +126,12 @@ async def login(
         access_token=access_token,
         token_type="bearer"
     )
-# Current Logged-in User
+
+
+# ========================================================
+# CURRENT LOGGED-IN USER
+# ========================================================
+
 @router.get(
     "/me",
     response_model=UserResponse
@@ -120,13 +140,18 @@ async def get_me(
     current_user: User = Depends(get_current_user)
 ):
     return current_user
+
+
+# ========================================================
+# CHANGE PASSWORD
+# ========================================================
+
 @router.put("/change-password")
 async def change_password(
     request: ChangePasswordRequest,
     db: DBSessionDep,
     current_user: User = Depends(get_current_user),
 ):
-    # Verify old password
     if not verify_password(
         request.old_password,
         current_user.password
@@ -136,16 +161,24 @@ async def change_password(
             detail="Old password is incorrect"
         )
 
-    # Hash new password
     current_user.password = hash_password(
         request.new_password
     )
+
+    # Invalidate any previously generated reset token
+    current_user.reset_token_jti = None
 
     await db.commit()
 
     return {
         "message": "Password changed successfully"
     }
+
+
+# ========================================================
+# FORGOT PASSWORD
+# ========================================================
+
 @router.post("/forgot-password")
 async def forgot_password(
     request: ForgotPasswordRequest,
@@ -163,17 +196,40 @@ async def forgot_password(
             detail="Email not found"
         )
 
+    if not user.is_active:
+        raise HTTPException(
+            status_code=403,
+            detail="Inactive user account"
+        )
+
+    # Generate unique token ID
+    reset_jti = str(uuid4())
+
+    # Save token ID in database
+    user.reset_token_jti = reset_jti
+
+    # Generate reset token valid for 10 minutes
     reset_token = create_access_token(
         data={
             "sub": user.email,
-            "purpose": "reset_password"
-        }
+            "purpose": "reset_password",
+            "jti": reset_jti
+        },
+        expires_delta=timedelta(minutes=10)
     )
+
+    await db.commit()
 
     return {
         "message": "Reset token generated successfully",
         "reset_token": reset_token
     }
+
+
+# ========================================================
+# RESET PASSWORD
+# ========================================================
+
 @router.post("/reset-password")
 async def reset_password(
     request: ResetPasswordRequest,
@@ -194,9 +250,19 @@ async def reset_password(
         )
 
     email = payload.get("sub")
+    token_jti = payload.get("jti")
 
+    if not email or not token_jti:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid reset token"
+        )
+
+    # Lock user row to prevent simultaneous token reuse
     result = await db.execute(
-        select(User).where(User.email == email)
+        select(User)
+        .where(User.email == email)
+        .with_for_update()
     )
 
     user = result.scalar_one_or_none()
@@ -207,15 +273,38 @@ async def reset_password(
             detail="User not found"
         )
 
+    if not user.is_active:
+        raise HTTPException(
+            status_code=403,
+            detail="Inactive user account"
+        )
+
+    # Verify one-time token ID
+    if user.reset_token_jti != token_jti:
+        raise HTTPException(
+            status_code=401,
+            detail="Reset token already used or invalid"
+        )
+
+    # Update password
     user.password = hash_password(
         request.new_password
     )
+
+    # Invalidate token immediately
+    user.reset_token_jti = None
 
     await db.commit()
 
     return {
         "message": "Password reset successfully"
     }
+
+
+# ========================================================
+# SUPER ADMIN DASHBOARD
+# ========================================================
+
 @router.get("/super-admin")
 async def super_admin_dashboard(
     current_user: User = Depends(require_super_admin)
@@ -225,6 +314,10 @@ async def super_admin_dashboard(
         "username": current_user.username
     }
 
+
+# ========================================================
+# HOSPITAL ADMIN DASHBOARD
+# ========================================================
 
 @router.get("/hospital-admin")
 async def hospital_admin_dashboard(
@@ -236,6 +329,10 @@ async def hospital_admin_dashboard(
     }
 
 
+# ========================================================
+# DOCTOR DASHBOARD
+# ========================================================
+
 @router.get("/doctor")
 async def doctor_dashboard(
     current_user: User = Depends(require_doctor)
@@ -246,6 +343,10 @@ async def doctor_dashboard(
     }
 
 
+# ========================================================
+# PATIENT DASHBOARD
+# ========================================================
+
 @router.get("/patient")
 async def patient_dashboard(
     current_user: User = Depends(require_patient)
@@ -254,4 +355,3 @@ async def patient_dashboard(
         "message": "Welcome Patient",
         "username": current_user.username
     }
-    

@@ -1,3 +1,4 @@
+
 from sqlalchemy import Boolean, Column, ForeignKey, Integer, String
 from sqlalchemy.orm import relationship
 
@@ -54,6 +55,11 @@ class User(Base):
         default=True
     )
 
+    reset_token_jti = Column(
+        String(36),
+        nullable=True
+    )
+
     role_id = Column(
         Integer,
         ForeignKey("roles.id"),
@@ -81,8 +87,9 @@ class User(Base):
         back_populates="user",
         uselist=False
     )
+
     nurse = relationship(
-    "Nurse",
-    back_populates="user",
-    uselist=False
-)
+        "Nurse",
+        back_populates="user",
+        uselist=False
+    )
