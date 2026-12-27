@@ -624,3 +624,216 @@ async def test_patient_cannot_access_nurse_list(api_client, db_session):
 
     finally:
         restore_authenticated_user(previous_override)
+
+# ============================================================
+# TEST 15: NEGATIVE EXPERIENCE REJECTED
+# ============================================================
+
+def test_nurse_negative_experience_rejected():
+    from app.schema.nurse import NurseCreate
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        NurseCreate(
+            user_id=1,
+            department_id=1,
+            qualification="B.Sc Nursing",
+            experience=-1,
+        )
+
+
+# ============================================================
+# TEST 16: EXPERIENCE ABOVE 60 REJECTED
+# ============================================================
+
+def test_nurse_experience_above_limit_rejected():
+    from app.schema.nurse import NurseCreate
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        NurseCreate(
+            user_id=1,
+            department_id=1,
+            qualification="B.Sc Nursing",
+            experience=61,
+        )
+
+
+# ============================================================
+# TEST 17: EMPTY QUALIFICATION REJECTED
+# ============================================================
+
+def test_nurse_empty_qualification_rejected():
+    from app.schema.nurse import NurseCreate
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        NurseCreate(
+            user_id=1,
+            department_id=1,
+            qualification="   ",
+            experience=2,
+        )
+
+
+# ============================================================
+# TEST 18: QUALIFICATION ABOVE 100 CHARACTERS REJECTED
+# ============================================================
+
+def test_nurse_long_qualification_rejected():
+    from app.schema.nurse import NurseCreate
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        NurseCreate(
+            user_id=1,
+            department_id=1,
+            qualification="A" * 101,
+            experience=2,
+        )
+
+
+# ============================================================
+# TEST 19: EXTRA FIELDS REJECTED
+# ============================================================
+
+def test_nurse_extra_fields_rejected():
+    from app.schema.nurse import NurseCreate
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        NurseCreate(
+            user_id=1,
+            department_id=1,
+            qualification="B.Sc Nursing",
+            experience=2,
+            unknown_field="not allowed",
+        )
+
+
+# ============================================================
+# TEST 20: ZERO DEPARTMENT ID REJECTED
+# ============================================================
+
+def test_nurse_invalid_department_id_rejected():
+    from app.schema.nurse import NurseCreate
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        NurseCreate(
+            user_id=1,
+            department_id=0,
+            qualification="B.Sc Nursing",
+            experience=2,
+        )
+
+# ============================================================
+# TEST 21: INACTIVE USER CANNOT GET NURSE PROFILE
+# ============================================================
+
+@pytest.mark.asyncio
+async def test_inactive_user_cannot_view_own_nurse_profile(
+    api_client,
+    db_session,
+):
+    hospital = await create_hospital(db_session, 224)
+
+    nurse, nurse_user, department = await create_nurse(
+        db_session,
+        hospital,
+        224,
+    )
+
+    nurse_user.is_active = False
+    await db_session.flush()
+
+    previous_override = set_authenticated_user(nurse_user)
+
+    try:
+        response = await api_client.get("/api/nurses/my-profile")
+
+        assert response.status_code == 403
+
+    finally:
+        restore_authenticated_user(previous_override)
+
+
+# ============================================================
+# TEST 22: INACTIVE USER CANNOT GET NURSE PROFILE BY ID
+# ============================================================
+
+@pytest.mark.asyncio
+async def test_inactive_nurse_user_profile_not_visible(
+    api_client,
+    db_session,
+):
+    await create_role(db_session, 2, "Hospital Admin")
+    await create_role(db_session, 4, "Nurse")
+
+    hospital = await create_hospital(db_session, 225)
+
+    admin = await create_user(db_session, 225, 2, hospital.id)
+
+    nurse, nurse_user, department = await create_nurse(
+        db_session,
+        hospital,
+        225,
+    )
+
+    nurse_user.is_active = False
+    await db_session.flush()
+
+    previous_override = set_authenticated_user(admin)
+
+    try:
+        response = await api_client.get(
+            f"/api/nurses/{nurse.id}"
+        )
+
+        assert response.status_code == 404
+
+    finally:
+        restore_authenticated_user(previous_override)
+
+
+# ============================================================
+# TEST 23: INACTIVE NURSE CANNOT BE UPDATED
+# ============================================================
+
+@pytest.mark.asyncio
+async def test_inactive_nurse_cannot_be_updated(
+    api_client,
+    db_session,
+):
+    await create_role(db_session, 2, "Hospital Admin")
+    await create_role(db_session, 4, "Nurse")
+
+    hospital = await create_hospital(db_session, 226)
+
+    admin = await create_user(db_session, 226, 2, hospital.id)
+
+    nurse, nurse_user, department = await create_nurse(
+        db_session,
+        hospital,
+        226,
+        is_active=False,
+    )
+
+    previous_override = set_authenticated_user(admin)
+
+    try:
+        response = await api_client.put(
+            f"/api/nurses/{nurse.id}",
+            json={
+                "department_id": department.id,
+                "qualification": "M.Sc Nursing",
+                "experience": 5,
+                "is_active": True,
+            },
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Cannot update an inactive nurse"
+
+    finally:
+        restore_authenticated_user(previous_override)

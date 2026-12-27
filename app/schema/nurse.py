@@ -1,4 +1,5 @@
-from pydantic import BaseModel
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 # ============================================================
@@ -6,10 +7,31 @@ from pydantic import BaseModel
 # ============================================================
 
 class NurseBase(BaseModel):
-    user_id: int
-    department_id: int
-    qualification: str
-    experience: int
+
+    model_config = ConfigDict(extra="forbid")
+
+    user_id: int = Field(gt=0)
+    department_id: int = Field(gt=0)
+
+    qualification: str = Field(
+        min_length=1,
+        max_length=100,
+    )
+
+    experience: int = Field(
+        ge=0,
+        le=60,
+    )
+
+    @field_validator("qualification")
+    @classmethod
+    def validate_qualification(cls, value: str) -> str:
+        value = value.strip()
+
+        if not value:
+            raise ValueError("Qualification cannot be empty")
+
+        return value
 
 
 # ============================================================
@@ -25,10 +47,32 @@ class NurseCreate(NurseBase):
 # ============================================================
 
 class NurseUpdate(BaseModel):
-    department_id: int
-    qualification: str
-    experience: int
+
+    model_config = ConfigDict(extra="forbid")
+
+    department_id: int = Field(gt=0)
+
+    qualification: str = Field(
+        min_length=1,
+        max_length=100,
+    )
+
+    experience: int = Field(
+        ge=0,
+        le=60,
+    )
+
     is_active: bool
+
+    @field_validator("qualification")
+    @classmethod
+    def validate_qualification(cls, value: str) -> str:
+        value = value.strip()
+
+        if not value:
+            raise ValueError("Qualification cannot be empty")
+
+        return value
 
 
 # ============================================================
@@ -36,8 +80,11 @@ class NurseUpdate(BaseModel):
 # ============================================================
 
 class NurseResponse(NurseBase):
+
     id: int
     is_active: bool
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(
+        from_attributes=True,
+        extra="forbid",
+    )
