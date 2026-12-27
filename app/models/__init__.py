@@ -60,4 +60,8 @@ __all__ = [
     "MedicineStockTransaction",
     "MedicineReorderReceipt",
     "Notification",
+    "PatientVitals",
 ]
+
+from app.models.patient_vitals import PatientVitals
+
