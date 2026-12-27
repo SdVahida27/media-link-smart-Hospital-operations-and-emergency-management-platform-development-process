@@ -31,6 +31,7 @@ from app.models.medicine_reorder_request import MedicineReorderRequest
 from app.models.medicine_stock_transaction import MedicineStockTransaction
 from app.models.medicine_reorder_receipt import MedicineReorderReceipt
 from app.models.notification import Notification
+from app.models.medication_administration import MedicationAdministration
 
 __all__ = [
     "Base",
@@ -63,6 +64,7 @@ __all__ = [
     "Notification",
     "PatientVitals",
     "NursingNote",
+    "MedicationAdministration",
 ]
 
 from app.models.patient_vitals import PatientVitals

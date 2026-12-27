@@ -39,6 +39,7 @@ from app.router.hospital_navigation_path import (
 from app.router.notification import router as notification_router
 from app.router.patient_vitals import router as patient_vitals_router
 from app.router.nursing_note import router as nursing_note_router
+from app.router.medication_administration import router as medication_administration_router
 
 app = FastAPI(
     title="MedLink API",
@@ -78,6 +79,7 @@ app.include_router(hospital_navigation_path_router)
 app.include_router(notification_router)
 app.include_router(patient_vitals_router)
 app.include_router(nursing_note_router)
+app.include_router(medication_administration_router)
 
 # Root API
 @app.get("/")
