@@ -25,55 +25,50 @@ async def create_patient(
     db: DBSessionDep,
     current_user: User = Depends(get_current_user),
 ):
-    # Only Super Admin and Hospital Admin
     if current_user.role_id not in [1, 2]:
         raise HTTPException(
             status_code=403,
             detail="Only Super Admin or Hospital Admin can create patient profiles"
         )
 
-    # Find target user
     result = await db.execute(
         select(User).where(User.id == patient_data.user_id)
     )
-
     user = result.scalar_one_or_none()
 
     if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    if not user.is_active:
         raise HTTPException(
-            status_code=404,
-            detail="User not found"
+            status_code=400,
+            detail="Cannot create profile for inactive user"
         )
 
-    # User must be Patient
     if user.role_id != 8:
         raise HTTPException(
             status_code=400,
             detail="Selected user is not a Patient"
         )
 
-    # Patient must belong to a hospital
     if user.hospital_id is None:
         raise HTTPException(
             status_code=400,
             detail="Patient must be assigned to a hospital"
         )
 
-    # Hospital Admin can create only for own hospital
-    if current_user.role_id == 2:
-        if user.hospital_id != current_user.hospital_id:
-            raise HTTPException(
-                status_code=403,
-                detail="You can create patients only for your hospital"
-            )
-
-    # Check existing patient profile
-    existing_result = await db.execute(
-        select(Patient).where(
-            Patient.user_id == patient_data.user_id
+    if (
+        current_user.role_id == 2
+        and user.hospital_id != current_user.hospital_id
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="You can create patients only for your hospital"
         )
-    )
 
+    existing_result = await db.execute(
+        select(Patient).where(Patient.user_id == patient_data.user_id)
+    )
     existing_patient = existing_result.scalar_one_or_none()
 
     if existing_patient:
@@ -113,7 +108,7 @@ async def get_my_patient_profile(
     result = await db.execute(
         select(Patient).where(
             Patient.user_id == current_user.id,
-            Patient.is_active == True
+            Patient.is_active == True,
         )
     )
 
@@ -133,44 +128,30 @@ async def get_all_patients(
     db: DBSessionDep,
     current_user: User = Depends(get_current_user),
 ):
-    # Super Admin → all active patients
+    query = (
+        select(Patient)
+        .join(User, Patient.user_id == User.id)
+        .where(
+            Patient.is_active == True,
+            User.is_active == True,
+        )
+    )
+
     if current_user.role_id == 1:
-        result = await db.execute(
-            select(Patient)
-            .join(User, Patient.user_id == User.id)
-            .where(
-                Patient.is_active == True
-            )
-        )
+        pass
 
-    # Hospital Admin → own hospital patients
     elif current_user.role_id == 2:
-        result = await db.execute(
-            select(Patient)
-            .join(User, Patient.user_id == User.id)
-            .where(
-                Patient.is_active == True,
-                User.hospital_id == current_user.hospital_id
-            )
-        )
-
-    # Patient → patients in own hospital
-    elif current_user.role_id == 8:
-        result = await db.execute(
-            select(Patient)
-            .join(User, Patient.user_id == User.id)
-            .where(
-                Patient.is_active == True,
-                User.hospital_id == current_user.hospital_id
-            )
+        query = query.where(
+            User.hospital_id == current_user.hospital_id
         )
 
     else:
         raise HTTPException(
             status_code=403,
-            detail="You are not authorized to view patients"
+            detail="You are not authorized to view patient lists"
         )
 
+    result = await db.execute(query)
     return result.scalars().all()
 
 
@@ -185,7 +166,8 @@ async def get_patient_by_id(
         .join(User, Patient.user_id == User.id)
         .where(
             Patient.id == patient_id,
-            Patient.is_active == True
+            Patient.is_active == True,
+            User.is_active == True,
         )
     )
 
@@ -199,12 +181,10 @@ async def get_patient_by_id(
 
     patient, patient_hospital_id = row
 
-    # Super Admin → any patient
     if current_user.role_id == 1:
         return patient
 
-    # Hospital Admin → own hospital patients
-    elif current_user.role_id == 2:
+    if current_user.role_id == 2:
         if patient_hospital_id != current_user.hospital_id:
             raise HTTPException(
                 status_code=403,
@@ -212,8 +192,7 @@ async def get_patient_by_id(
             )
         return patient
 
-    # Patient → only own profile
-    elif current_user.role_id == 8:
+    if current_user.role_id == 8:
         if patient.user_id != current_user.id:
             raise HTTPException(
                 status_code=403,
@@ -221,11 +200,10 @@ async def get_patient_by_id(
             )
         return patient
 
-    else:
-        raise HTTPException(
-            status_code=403,
-            detail="You are not authorized to view patients"
-        )
+    raise HTTPException(
+        status_code=403,
+        detail="You are not authorized to view patients"
+    )
 
 
 @router.patch("/{patient_id}", response_model=PatientResponse)
@@ -235,15 +213,10 @@ async def update_patient(
     db: DBSessionDep,
     current_user: User = Depends(get_current_user),
 ):
-    # Find patient by ID.
-    # Do not filter is_active here because Super Admin
-    # must be able to reactivate an inactive profile.
     result = await db.execute(
         select(Patient, User.hospital_id)
         .join(User, Patient.user_id == User.id)
-        .where(
-            Patient.id == patient_id
-        )
+        .where(Patient.id == patient_id)
     )
 
     row = result.first()
@@ -256,11 +229,9 @@ async def update_patient(
 
     patient, patient_hospital_id = row
 
-    # Super Admin → any patient
     if current_user.role_id == 1:
         pass
 
-    # Hospital Admin → own hospital
     elif current_user.role_id == 2:
         if patient_hospital_id != current_user.hospital_id:
             raise HTTPException(
@@ -268,7 +239,6 @@ async def update_patient(
                 detail="You can update patients only from your hospital"
             )
 
-    # Patient → only own profile
     elif current_user.role_id == 8:
         if patient.user_id != current_user.id:
             raise HTTPException(
@@ -276,11 +246,21 @@ async def update_patient(
                 detail="You can update only your own patient profile"
             )
 
-        # Patient cannot change their own active status
-        if patient_data.is_active is not None:
+        if not patient.is_active:
             raise HTTPException(
                 status_code=403,
-                detail="Patients cannot change their profile active status"
+                detail="Inactive patient profiles cannot be updated"
+            )
+
+        allowed_fields = {"address", "emergency_contact"}
+        supplied_fields = set(
+            patient_data.model_fields_set
+        )
+
+        if not supplied_fields.issubset(allowed_fields):
+            raise HTTPException(
+                status_code=403,
+                detail="Patients can update only address and emergency contact"
             )
 
     else:
@@ -311,7 +291,7 @@ async def delete_patient(
         .join(User, Patient.user_id == User.id)
         .where(
             Patient.id == patient_id,
-            Patient.is_active == True
+            Patient.is_active == True,
         )
     )
 
@@ -325,11 +305,9 @@ async def delete_patient(
 
     patient, patient_hospital_id = row
 
-    # Super Admin → can delete any patient
     if current_user.role_id == 1:
         pass
 
-    # Hospital Admin → own hospital only
     elif current_user.role_id == 2:
         if patient_hospital_id != current_user.hospital_id:
             raise HTTPException(
@@ -337,14 +315,12 @@ async def delete_patient(
                 detail="You can delete patients only from your hospital"
             )
 
-    # Patient cannot delete profile
     else:
         raise HTTPException(
             status_code=403,
             detail="You are not authorized to delete patients"
         )
 
-    # Soft delete
     patient.is_active = False
 
     await db.commit()

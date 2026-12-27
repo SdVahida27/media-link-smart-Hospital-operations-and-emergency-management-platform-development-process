@@ -1,4 +1,5 @@
-from pydantic import BaseModel
+
+from pydantic import BaseModel, ConfigDict
 
 
 class PatientBase(BaseModel):
@@ -10,10 +11,14 @@ class PatientBase(BaseModel):
 
 
 class PatientCreate(PatientBase):
+    model_config = ConfigDict(extra="forbid")
+
     user_id: int
 
 
 class PatientUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     blood_group: str | None = None
     date_of_birth: str | None = None
     gender: str | None = None
@@ -27,5 +32,4 @@ class PatientResponse(PatientBase):
     user_id: int
     is_active: bool
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
