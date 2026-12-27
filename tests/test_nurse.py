@@ -837,3 +837,446 @@ async def test_inactive_nurse_cannot_be_updated(
 
     finally:
         restore_authenticated_user(previous_override)
+# TEST 24: INACTIVE USER CANNOT BE CREATED AS NURSE
+
+@pytest.mark.asyncio
+async def test_inactive_user_cannot_create_nurse(
+    api_client,
+    db_session,
+):
+    await create_role(db_session, 2, "Hospital Admin")
+    await create_role(db_session, 4, "Nurse")
+
+    hospital = await create_hospital(db_session, 227)
+
+    admin = await create_user(db_session, 227, 2, hospital.id)
+    nurse_user = await create_user(db_session, 228, 4, hospital.id)
+
+    nurse_user.is_active = False
+
+    department = await create_department(
+        db_session, hospital, 227
+    )
+
+    await db_session.flush()
+
+    previous_override = set_authenticated_user(admin)
+
+    try:
+        response = await api_client.post(
+            "/api/nurses/",
+            json={
+                "user_id": nurse_user.id,
+                "department_id": department.id,
+                "qualification": "B.Sc Nursing",
+                "experience": 2,
+            },
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == (
+            "Cannot create a nurse profile for an inactive user"
+        )
+
+    finally:
+        restore_authenticated_user(previous_override)
+# TEST 25: ADMIN CANNOT ASSIGN NURSE TO OTHER HOSPITAL DEPARTMENT
+
+@pytest.mark.asyncio
+async def test_admin_cannot_assign_nurse_to_other_hospital_department(
+    api_client,
+    db_session,
+):
+    await create_role(db_session, 2, "Hospital Admin")
+    await create_role(db_session, 4, "Nurse")
+
+    hospital_one = await create_hospital(db_session, 229)
+    hospital_two = await create_hospital(db_session, 230)
+
+    admin = await create_user(db_session, 229, 2, hospital_one.id)
+    nurse_user = await create_user(db_session, 230, 4, hospital_one.id)
+
+    department = await create_department(
+        db_session, hospital_two, 230
+    )
+
+    previous_override = set_authenticated_user(admin)
+
+    try:
+        response = await api_client.post(
+            "/api/nurses/",
+            json={
+                "user_id": nurse_user.id,
+                "department_id": department.id,
+                "qualification": "B.Sc Nursing",
+                "experience": 2,
+            },
+        )
+
+        assert response.status_code == 403
+        assert response.json()["detail"] == (
+            "You can only assign nurses to departments from your hospital"
+        )
+
+    finally:
+        restore_authenticated_user(previous_override)
+# TEST 26: ADMIN CANNOT UPDATE NURSE WITH INACTIVE DEPARTMENT
+
+@pytest.mark.asyncio
+async def test_admin_cannot_update_nurse_with_inactive_department(
+    api_client,
+    db_session,
+):
+    await create_role(db_session, 2, "Hospital Admin")
+    await create_role(db_session, 4, "Nurse")
+
+    hospital = await create_hospital(db_session, 231)
+
+    admin = await create_user(db_session, 231, 2, hospital.id)
+
+    nurse, nurse_user, department = await create_nurse(
+        db_session, hospital, 231
+    )
+
+    inactive_department = await create_department(
+        db_session,
+        hospital,
+        232,
+        is_active=False,
+    )
+
+    previous_override = set_authenticated_user(admin)
+
+    try:
+        response = await api_client.put(
+            f"/api/nurses/{nurse.id}",
+            json={
+                "department_id": inactive_department.id,
+                "qualification": "M.Sc Nursing",
+                "experience": 5,
+                "is_active": True,
+            },
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == (
+            "Cannot assign nurse to an inactive department"
+        )
+
+    finally:
+        restore_authenticated_user(previous_override)
+# TEST 27: HOSPITAL ADMIN CAN ONLY LIST OWN HOSPITAL NURSES
+
+@pytest.mark.asyncio
+async def test_nurse_list_is_restricted_to_own_hospital(
+    api_client,
+    db_session,
+):
+    await create_role(db_session, 2, "Hospital Admin")
+    await create_role(db_session, 4, "Nurse")
+
+    hospital_one = await create_hospital(db_session, 233)
+    hospital_two = await create_hospital(db_session, 234)
+
+    admin = await create_user(db_session, 233, 2, hospital_one.id)
+
+    own_nurse, _, _ = await create_nurse(
+        db_session, hospital_one, 233
+    )
+
+    other_nurse, _, _ = await create_nurse(
+        db_session, hospital_two, 234
+    )
+
+    previous_override = set_authenticated_user(admin)
+
+    try:
+        response = await api_client.get("/api/nurses/")
+
+        assert response.status_code == 200
+
+        nurse_ids = [item["id"] for item in response.json()]
+
+        assert own_nurse.id in nurse_ids
+        assert other_nurse.id not in nurse_ids
+
+    finally:
+        restore_authenticated_user(previous_override)
+# TEST 28: PATIENT CANNOT UPDATE OR DELETE NURSE
+
+@pytest.mark.asyncio
+async def test_patient_cannot_update_or_delete_nurse(
+    api_client,
+    db_session,
+):
+    await create_role(db_session, 2, "Hospital Admin")
+    await create_role(db_session, 4, "Nurse")
+    await create_role(db_session, 8, "Patient")
+
+    hospital = await create_hospital(db_session, 235)
+
+    patient = await create_user(
+        db_session, 235, 8, hospital.id
+    )
+
+    nurse, nurse_user, department = await create_nurse(
+        db_session, hospital, 235
+    )
+
+    previous_override = set_authenticated_user(patient)
+
+    try:
+        update_response = await api_client.put(
+            f"/api/nurses/{nurse.id}",
+            json={
+                "department_id": department.id,
+                "qualification": "M.Sc Nursing",
+                "experience": 5,
+                "is_active": True,
+            },
+        )
+
+        assert update_response.status_code == 403
+
+        delete_response = await api_client.delete(
+            f"/api/nurses/{nurse.id}"
+        )
+
+        assert delete_response.status_code == 403
+
+        await db_session.refresh(nurse)
+        assert nurse.is_active is True
+
+    finally:
+        restore_authenticated_user(previous_override)
+# TEST 29: INACTIVE NURSE USER CANNOT BE UPDATED
+
+@pytest.mark.asyncio
+async def test_inactive_nurse_user_cannot_be_updated(
+    api_client,
+    db_session,
+):
+    await create_role(db_session, 2, "Hospital Admin")
+    await create_role(db_session, 4, "Nurse")
+
+    hospital = await create_hospital(db_session, 236)
+
+    admin = await create_user(db_session, 236, 2, hospital.id)
+
+    nurse, nurse_user, department = await create_nurse(
+        db_session, hospital, 236
+    )
+
+    nurse_user.is_active = False
+    await db_session.flush()
+
+    previous_override = set_authenticated_user(admin)
+
+    try:
+        response = await api_client.put(
+            f"/api/nurses/{nurse.id}",
+            json={
+                "department_id": department.id,
+                "qualification": "M.Sc Nursing",
+                "experience": 5,
+                "is_active": True,
+            },
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == (
+            "Cannot update a nurse whose user account is inactive"
+        )
+
+    finally:
+        restore_authenticated_user(previous_override)
+@pytest.mark.asyncio
+async def test_nurse_cannot_view_another_nurse_same_hospital(
+    api_client,
+    db_session,
+):
+    await create_role(db_session, 4, "Nurse")
+
+    hospital = await create_hospital(db_session, 901)
+
+    nurse_one, user_one, department = await create_nurse(
+        db_session, hospital, 901
+    )
+
+    nurse_two, user_two, department_two = await create_nurse(
+        db_session, hospital, 902
+    )
+
+    previous_override = set_authenticated_user(user_one)
+
+    try:
+        response = await api_client.get(
+            f"/api/nurses/{nurse_two.id}"
+        )
+
+        assert response.status_code == 403
+
+    finally:
+        restore_authenticated_user(previous_override)
+@pytest.mark.asyncio
+async def test_nurse_list_returns_only_own_profile(
+    api_client,
+    db_session,
+):
+    await create_role(db_session, 4, "Nurse")
+
+    hospital = await create_hospital(db_session, 903)
+
+    nurse_one, user_one, department = await create_nurse(
+        db_session, hospital, 903
+    )
+
+    nurse_two, user_two, department_two = await create_nurse(
+        db_session, hospital, 904
+    )
+
+    previous_override = set_authenticated_user(user_one)
+
+    try:
+        response = await api_client.get("/api/nurses/")
+
+        assert response.status_code == 200
+
+        data = response.json()
+
+        assert len(data) == 1
+        assert data[0]["id"] == nurse_one.id
+        assert data[0]["user_id"] == user_one.id
+
+    finally:
+        restore_authenticated_user(previous_override)
+@pytest.mark.asyncio
+async def test_doctor_can_view_own_hospital_nurses(
+    api_client,
+    db_session,
+):
+    await create_role(db_session, 3, "Doctor")
+    await create_role(db_session, 4, "Nurse")
+
+    hospital = await create_hospital(db_session, 905)
+
+    nurse, nurse_user, department = await create_nurse(
+        db_session, hospital, 905
+    )
+
+    doctor = await create_user(
+        db_session,
+        hospital_id=hospital.id,
+        role_id=3,
+    )
+
+    previous_override = set_authenticated_user(doctor)
+
+    try:
+        response = await api_client.get("/api/nurses/")
+
+        assert response.status_code == 200
+        data = response.json()
+        assert any(item["id"] == nurse.id for item in data)
+
+    finally:
+        restore_authenticated_user(previous_override)
+@pytest.mark.asyncio
+async def test_doctor_can_view_own_hospital_nurses(
+    api_client,
+    db_session,
+):
+    await create_role(db_session, 3, "Doctor")
+    await create_role(db_session, 4, "Nurse")
+
+    hospital = await create_hospital(db_session, 906)
+
+    nurse, nurse_user, department = await create_nurse(
+        db_session, hospital, 906
+    )
+
+    doctor = await create_user(
+        db_session, 907, 3, hospital.id
+    )
+
+    previous_override = set_authenticated_user(doctor)
+
+    try:
+        response = await api_client.get("/api/nurses/")
+
+        assert response.status_code == 200
+
+        data = response.json()
+
+        assert any(item["id"] == nurse.id for item in data)
+
+    finally:
+        restore_authenticated_user(previous_override)
+@pytest.mark.asyncio
+async def test_doctor_cannot_view_other_hospital_nurse(
+    api_client,
+    db_session,
+):
+    await create_role(db_session, 3, "Doctor")
+    await create_role(db_session, 4, "Nurse")
+
+    hospital_one = await create_hospital(db_session, 908)
+    hospital_two = await create_hospital(db_session, 909)
+
+    nurse, nurse_user, department = await create_nurse(
+        db_session, hospital_two, 908
+    )
+
+    doctor = await create_user(
+        db_session, 909, 3, hospital_one.id
+    )
+
+    previous_override = set_authenticated_user(doctor)
+
+    try:
+        response = await api_client.get(
+            f"/api/nurses/{nurse.id}"
+        )
+
+        assert response.status_code == 403
+
+    finally:
+        restore_authenticated_user(previous_override)
+@pytest.mark.asyncio
+async def test_super_admin_can_view_nurses_across_hospitals(
+    api_client,
+    db_session,
+):
+    await create_role(db_session, 1, "Super Admin")
+    await create_role(db_session, 4, "Nurse")
+
+    hospital_one = await create_hospital(db_session, 910)
+    hospital_two = await create_hospital(db_session, 911)
+
+    nurse_one, user_one, department_one = await create_nurse(
+        db_session, hospital_one, 910
+    )
+
+    nurse_two, user_two, department_two = await create_nurse(
+        db_session, hospital_two, 911
+    )
+
+    admin = await create_user(
+        db_session, 912, 1, None
+    )
+
+    previous_override = set_authenticated_user(admin)
+
+    try:
+        response = await api_client.get("/api/nurses/")
+
+        assert response.status_code == 200
+
+        data = response.json()
+        nurse_ids = {item["id"] for item in data}
+
+        assert nurse_one.id in nurse_ids
+        assert nurse_two.id in nurse_ids
+
+    finally:
+        restore_authenticated_user(previous_override)

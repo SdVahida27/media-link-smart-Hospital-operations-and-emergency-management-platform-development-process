@@ -36,8 +36,6 @@ async def create_nurse(
     db: DBSessionDep,
     current_user: User = Depends(require_hospital_admin),
 ):
-
-    # Get selected user
     result = await db.execute(
         select(User).where(User.id == nurse.user_id)
     )
@@ -46,31 +44,27 @@ async def create_nurse(
     if db_user is None:
         raise HTTPException(
             status_code=404,
-            detail="User not found"
+            detail="User not found",
         )
 
-    # User must be active
     if not db_user.is_active:
         raise HTTPException(
             status_code=400,
-            detail="Cannot create a nurse profile for an inactive user"
+            detail="Cannot create a nurse profile for an inactive user",
         )
 
-    # User must have Nurse role (role_id = 4)
     if db_user.role_id != 4:
         raise HTTPException(
             status_code=400,
-            detail="Selected user is not a Nurse"
+            detail="Selected user is not a Nurse",
         )
 
-    # Hospital restriction
     if db_user.hospital_id != current_user.hospital_id:
         raise HTTPException(
             status_code=403,
-            detail="You can only create nurses for your hospital"
+            detail="You can only create nurses for your hospital",
         )
 
-    # Get department
     result = await db.execute(
         select(Department).where(
             Department.id == nurse.department_id
@@ -81,22 +75,21 @@ async def create_nurse(
     if department is None:
         raise HTTPException(
             status_code=404,
-            detail="Department not found"
+            detail="Department not found",
         )
 
     if department.hospital_id != current_user.hospital_id:
         raise HTTPException(
             status_code=403,
-            detail="You can only assign nurses to departments from your hospital"
+            detail="You can only assign nurses to departments from your hospital",
         )
 
     if not department.is_active:
         raise HTTPException(
             status_code=400,
-            detail="Cannot assign nurse to an inactive department"
+            detail="Cannot assign nurse to an inactive department",
         )
 
-    # Duplicate profile check
     result = await db.execute(
         select(Nurse).where(
             Nurse.user_id == nurse.user_id
@@ -107,10 +100,9 @@ async def create_nurse(
     if existing:
         raise HTTPException(
             status_code=400,
-            detail="Nurse profile already exists"
+            detail="Nurse profile already exists",
         )
 
-    # Create nurse
     new_nurse = Nurse(
         user_id=nurse.user_id,
         department_id=nurse.department_id,
@@ -136,11 +128,10 @@ async def get_my_nurse_profile(
     db: DBSessionDep,
     current_user: User = Depends(require_nurse),
 ):
-
     if not current_user.is_active:
         raise HTTPException(
             status_code=403,
-            detail="Inactive users cannot access nurse profiles"
+            detail="Inactive users cannot access nurse profiles",
         )
 
     result = await db.execute(
@@ -154,7 +145,7 @@ async def get_my_nurse_profile(
     if nurse is None:
         raise HTTPException(
             status_code=404,
-            detail="Active nurse profile not found"
+            detail="Active nurse profile not found",
         )
 
     return {
@@ -167,8 +158,10 @@ async def get_my_nurse_profile(
 
 # ============================================================
 # GET NURSE BY ID
-# Super Admin + Hospital Admin + Doctor + Nurse
-# Active nurses and active users only
+# Super Admin: All hospitals
+# Hospital Admin: Own hospital
+# Doctor: Own hospital
+# Nurse: Own profile only
 # ============================================================
 
 @router.get("/{nurse_id}", response_model=NurseResponse)
@@ -177,11 +170,10 @@ async def get_nurse(
     db: DBSessionDep,
     current_user: User = Depends(get_current_user),
 ):
-
     if current_user.role_id not in [1, 2, 3, 4]:
         raise HTTPException(
             status_code=403,
-            detail="You are not authorized to access nurses"
+            detail="You are not authorized to access nurses",
         )
 
     result = await db.execute(
@@ -198,29 +190,43 @@ async def get_nurse(
     if nurse is None:
         raise HTTPException(
             status_code=404,
-            detail="Active nurse not found"
+            detail="Active nurse not found",
         )
 
-    # Super Admin can view active nurses from all hospitals
+    # Super Admin can access all hospitals
     if current_user.role_id == 1:
         return nurse
 
-    # Other permitted roles: own hospital only
+    # Nurse can access only own profile
+    if current_user.role_id == 4:
+        if nurse.user_id != current_user.id:
+            raise HTTPException(
+                status_code=403,
+                detail="Nurses can only access their own profile",
+            )
+        return nurse
+
+    # Fetch nurse's user separately.
+    # Avoid async lazy-loading through nurse.user.
     user_result = await db.execute(
-        select(User).where(User.id == nurse.user_id)
+        select(User).where(
+            User.id == nurse.user_id,
+            User.is_active.is_(True),
+        )
     )
     nurse_user = user_result.scalar_one_or_none()
 
     if nurse_user is None:
         raise HTTPException(
             status_code=404,
-            detail="Nurse user not found"
+            detail="Nurse user not found",
         )
 
+    # Hospital Admin and Doctor: own hospital only
     if nurse_user.hospital_id != current_user.hospital_id:
         raise HTTPException(
             status_code=403,
-            detail="You can only access nurses from your hospital"
+            detail="You can only access nurses from your hospital",
         )
 
     return nurse
@@ -228,8 +234,10 @@ async def get_nurse(
 
 # ============================================================
 # GET ALL NURSES
-# Super Admin + Hospital Admin + Doctor + Nurse
-# Active nurses and active users only
+# Super Admin: All hospitals
+# Hospital Admin: Own hospital
+# Doctor: Own hospital
+# Nurse: Own profile only
 # ============================================================
 
 @router.get("/", response_model=list[NurseResponse])
@@ -237,11 +245,10 @@ async def get_all_nurses(
     db: DBSessionDep,
     current_user: User = Depends(get_current_user),
 ):
-
     if current_user.role_id not in [1, 2, 3, 4]:
         raise HTTPException(
             status_code=403,
-            detail="You are not authorized to access nurses"
+            detail="You are not authorized to access nurses",
         )
 
     query = (
@@ -253,13 +260,20 @@ async def get_all_nurses(
         )
     )
 
-    # Hospital restriction for non-super-admin users
-    if current_user.role_id != 1:
+    # Nurse can see only own profile
+    if current_user.role_id == 4:
+        query = query.where(
+            Nurse.user_id == current_user.id
+        )
+
+    # Hospital Admin and Doctor: own hospital
+    elif current_user.role_id != 1:
         query = query.where(
             User.hospital_id == current_user.hospital_id
         )
 
     result = await db.execute(query)
+
     return result.scalars().all()
 
 
@@ -275,7 +289,6 @@ async def update_nurse(
     db: DBSessionDep,
     current_user: User = Depends(require_hospital_admin),
 ):
-
     result = await db.execute(
         select(Nurse).where(Nurse.id == nurse_id)
     )
@@ -284,13 +297,13 @@ async def update_nurse(
     if nurse is None:
         raise HTTPException(
             status_code=404,
-            detail="Nurse not found"
+            detail="Nurse not found",
         )
 
     if not nurse.is_active:
         raise HTTPException(
             status_code=400,
-            detail="Cannot update an inactive nurse"
+            detail="Cannot update an inactive nurse",
         )
 
     user_result = await db.execute(
@@ -301,19 +314,19 @@ async def update_nurse(
     if nurse_user is None:
         raise HTTPException(
             status_code=404,
-            detail="Nurse user not found"
+            detail="Nurse user not found",
         )
 
     if not nurse_user.is_active:
         raise HTTPException(
             status_code=400,
-            detail="Cannot update a nurse whose user account is inactive"
+            detail="Cannot update a nurse whose user account is inactive",
         )
 
     if nurse_user.hospital_id != current_user.hospital_id:
         raise HTTPException(
             status_code=403,
-            detail="You can only update nurses from your hospital"
+            detail="You can only update nurses from your hospital",
         )
 
     department_result = await db.execute(
@@ -326,19 +339,19 @@ async def update_nurse(
     if department is None:
         raise HTTPException(
             status_code=404,
-            detail="Department not found"
+            detail="Department not found",
         )
 
     if department.hospital_id != current_user.hospital_id:
         raise HTTPException(
             status_code=403,
-            detail="You can only assign nurses to departments from your hospital"
+            detail="You can only assign nurses to departments from your hospital",
         )
 
     if not department.is_active:
         raise HTTPException(
             status_code=400,
-            detail="Cannot assign nurse to an inactive department"
+            detail="Cannot assign nurse to an inactive department",
         )
 
     nurse.department_id = request.department_id
@@ -364,7 +377,6 @@ async def delete_nurse(
     db: DBSessionDep,
     current_user: User = Depends(require_hospital_admin),
 ):
-
     result = await db.execute(
         select(Nurse).where(Nurse.id == nurse_id)
     )
@@ -373,7 +385,7 @@ async def delete_nurse(
     if nurse is None:
         raise HTTPException(
             status_code=404,
-            detail="Nurse not found"
+            detail="Nurse not found",
         )
 
     user_result = await db.execute(
@@ -384,22 +396,21 @@ async def delete_nurse(
     if nurse_user is None:
         raise HTTPException(
             status_code=404,
-            detail="Nurse user not found"
+            detail="Nurse user not found",
         )
 
     if nurse_user.hospital_id != current_user.hospital_id:
         raise HTTPException(
             status_code=403,
-            detail="You can only delete nurses from your hospital"
+            detail="You can only delete nurses from your hospital",
         )
 
     if not nurse.is_active:
         raise HTTPException(
             status_code=400,
-            detail="Nurse is already inactive"
+            detail="Nurse is already inactive",
         )
 
-    # Soft delete
     nurse.is_active = False
 
     await db.commit()
