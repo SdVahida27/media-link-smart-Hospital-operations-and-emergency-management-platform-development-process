@@ -40,6 +40,7 @@ from app.router.notification import router as notification_router
 from app.router.patient_vitals import router as patient_vitals_router
 from app.router.nursing_note import router as nursing_note_router
 from app.router.medication_administration import router as medication_administration_router
+from app.router.discharge_summary import router as discharge_summary_router
 
 app = FastAPI(
     title="MedLink API",
@@ -92,3 +93,4 @@ def root():
 async def db_test(db: DBSessionDep):
     await db.execute(text("SELECT 1"))
     return {"message": "Database Connected Successfully"}
+app.include_router(discharge_summary_router)

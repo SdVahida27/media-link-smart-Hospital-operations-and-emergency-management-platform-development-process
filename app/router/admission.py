@@ -5,6 +5,7 @@ from app.core.auth import get_current_user
 from app.core.database import DBSessionDep
 
 from app.models.admission import Admission
+from app.models.discharge_summary import DischargeSummary
 from app.models.bed import Bed
 from app.models.room import Room
 from app.models.user import User
@@ -403,6 +404,25 @@ async def discharge_patient(
         )
 
     # --------------------------------------------------------
+    # Require active discharge summary before discharge
+    # --------------------------------------------------------
+
+    summary_result = await db.execute(
+        select(DischargeSummary).where(
+            DischargeSummary.admission_id == admission.id,
+            DischargeSummary.is_active == True
+        )
+    )
+
+    discharge_summary = summary_result.scalar_one_or_none()
+
+    if discharge_summary is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Discharge summary must be created before discharging the patient"
+        )
+
+    # --------------------------------------------------------
     # Get bed
     # --------------------------------------------------------
 
@@ -427,9 +447,13 @@ async def discharge_patient(
 
     from datetime import date
 
+    discharge_date = date.today()
+
     admission.status = "DISCHARGED"
-    admission.discharge_date = date.today()
+    admission.discharge_date = discharge_date
     admission.is_active = False
+
+    discharge_summary.discharge_date = discharge_date
 
     # --------------------------------------------------------
     # Make bed available
