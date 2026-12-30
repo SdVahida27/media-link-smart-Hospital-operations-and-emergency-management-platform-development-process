@@ -6,6 +6,7 @@ from sqlalchemy import select
 from app.core.database import DBSessionDep
 from app.core.security import decode_access_token
 from app.models.user import User
+from app.models.doctor import Doctor
 
 
 oauth2_scheme = OAuth2PasswordBearer(
@@ -97,11 +98,23 @@ async def require_hospital_admin(
 
 async def require_doctor(
     current_user: User = Depends(get_current_user),
+    db: DBSessionDep = None,
 ):
     if current_user.role_id != 3:
         raise HTTPException(
             status_code=403,
             detail="Only Doctor can access this resource"
+        )
+
+    result = await db.execute(
+        select(Doctor).where(Doctor.user_id == current_user.id)
+    )
+    doctor = result.scalar_one_or_none()
+
+    if doctor is None or not doctor.is_active:
+        raise HTTPException(
+            status_code=404,
+            detail="Doctor profile not found or inactive"
         )
 
     return current_user
@@ -185,3 +198,4 @@ async def require_prescription_viewer(
         )
 
     return current_user
+
