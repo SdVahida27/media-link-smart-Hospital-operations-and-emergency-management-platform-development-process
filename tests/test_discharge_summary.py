@@ -408,3 +408,231 @@ async def test_discharge_updates_summary_and_releases_bed(
 
     finally:
         restore_authenticated_user(previous)
+
+
+@pytest.mark.asyncio
+async def test_patient_cannot_view_another_patients_discharge_summary(
+    api_client, db_session
+):
+    context = await create_test_context(db_session)
+
+    summary = await create_existing_summary(db_session, context)
+
+    another_patient = await create_user(
+        db_session, 8, context["hospital"].id
+    )
+
+    previous = set_authenticated_user(another_patient)
+
+    try:
+        response = await api_client.get(
+            f"/api/discharge-summaries/{summary.id}"
+        )
+
+        assert response.status_code == 403
+
+    finally:
+        restore_authenticated_user(previous)
+
+
+@pytest.mark.asyncio
+async def test_doctor_cannot_view_another_doctors_discharge_summary(
+    api_client, db_session
+):
+    context = await create_test_context(db_session)
+
+    summary = await create_existing_summary(db_session, context)
+
+    another_doctor_user = await create_user(
+        db_session, 3, context["hospital"].id
+    )
+
+    another_doctor = Doctor(
+        user_id=another_doctor_user.id,
+        department_id=context["doctor"].department_id,
+        specialization="Cardiology",
+        qualification="MBBS",
+        experience=4,
+        consultation_fee=600,
+        is_active=True,
+    )
+
+    db_session.add(another_doctor)
+    await db_session.flush()
+
+    previous = set_authenticated_user(another_doctor_user)
+
+    try:
+        response = await api_client.get(
+            f"/api/discharge-summaries/{summary.id}"
+        )
+
+        assert response.status_code == 403
+
+    finally:
+        restore_authenticated_user(previous)
+
+
+@pytest.mark.asyncio
+async def test_doctor_cannot_create_summary_for_another_hospital(
+    api_client, db_session
+):
+    context = await create_test_context(db_session)
+
+    another_hospital = await create_hospital(db_session)
+
+    another_department = Department(
+        name=f"Other Department {uuid.uuid4().hex[:6]}",
+        description="Another hospital department",
+        hospital_id=another_hospital.id,
+        is_active=True,
+    )
+    db_session.add(another_department)
+    await db_session.flush()
+
+    another_patient_user = await create_user(
+        db_session, 8, another_hospital.id
+    )
+
+    other_room = Room(
+        hospital_id=another_hospital.id,
+        room_number=f"R-{uuid.uuid4().hex[:6]}",
+        room_type="GENERAL",
+        floor_number=1,
+        is_active=True,
+    )
+    db_session.add(other_room)
+    await db_session.flush()
+
+    other_bed = Bed(
+        room_id=other_room.id,
+        bed_number=f"B-{uuid.uuid4().hex[:6]}",
+        bed_type="GENERAL",
+        status="OCCUPIED",
+        is_active=True,
+    )
+    db_session.add(other_bed)
+    await db_session.flush()
+
+    other_admission = Admission(
+        patient_id=another_patient_user.id,
+        bed_id=other_bed.id,
+        admission_date=date.today(),
+        reason="Treatment",
+        status="ADMITTED",
+        is_active=True,
+    )
+    db_session.add(other_admission)
+    await db_session.flush()
+
+    previous = set_authenticated_user(context["doctor_user"])
+
+    try:
+        response = await api_client.post(
+            "/api/discharge-summaries/",
+            json=valid_summary_payload(other_admission.id),
+        )
+
+        assert response.status_code == 403
+
+    finally:
+        restore_authenticated_user(previous)
+
+
+@pytest.mark.asyncio
+async def test_inactive_doctor_cannot_create_discharge_summary(
+    api_client, db_session
+):
+    context = await create_test_context(db_session)
+
+    context["doctor_user"].is_active = False
+    await db_session.flush()
+
+    previous = set_authenticated_user(context["doctor_user"])
+
+    try:
+        response = await api_client.post(
+            "/api/discharge-summaries/",
+            json=valid_summary_payload(context["admission"].id),
+        )
+
+        assert response.status_code == 403
+
+    finally:
+        restore_authenticated_user(previous)
+
+
+@pytest.mark.asyncio
+async def test_inactive_admission_cannot_have_discharge_summary(
+    api_client, db_session
+):
+    context = await create_test_context(db_session)
+
+    context["admission"].is_active = False
+    await db_session.flush()
+
+    previous = set_authenticated_user(context["doctor_user"])
+
+    try:
+        response = await api_client.post(
+            "/api/discharge-summaries/",
+            json=valid_summary_payload(context["admission"].id),
+        )
+
+        assert response.status_code == 404
+
+    finally:
+        restore_authenticated_user(previous)
+
+
+@pytest.mark.asyncio
+async def test_inactive_doctor_profile_cannot_create_discharge_summary(
+    api_client, db_session
+):
+    context = await create_test_context(db_session)
+
+    context["doctor"].is_active = False
+    await db_session.flush()
+
+    previous = set_authenticated_user(context["doctor_user"])
+
+    try:
+        response = await api_client.post(
+            "/api/discharge-summaries/",
+            json=valid_summary_payload(context["admission"].id),
+        )
+
+        assert response.status_code == 404
+
+    finally:
+        restore_authenticated_user(previous)
+
+
+@pytest.mark.asyncio
+async def test_database_rejects_duplicate_discharge_summary(
+    db_session
+):
+    from sqlalchemy.exc import IntegrityError
+
+    context = await create_test_context(db_session)
+
+    await create_existing_summary(db_session, context)
+
+    duplicate = DischargeSummary(
+        admission_id=context["admission"].id,
+        patient_id=context["patient_user"].id,
+        doctor_id=context["doctor"].id,
+        hospital_id=context["hospital"].id,
+        final_diagnosis="Duplicate diagnosis",
+        treatment_summary="Duplicate treatment",
+        condition_at_discharge="STABLE",
+        follow_up_instructions="Follow up",
+        is_active=True,
+    )
+
+    db_session.add(duplicate)
+
+    with pytest.raises(IntegrityError):
+        await db_session.flush()
+
+    await db_session.rollback()
