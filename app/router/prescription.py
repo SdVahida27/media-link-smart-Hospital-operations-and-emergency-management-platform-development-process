@@ -9,6 +9,7 @@ from app.core.auth import (
 from app.core.database import DBSessionDep
 
 from app.models.prescription import Prescription
+from app.models.medicine_dispensing import MedicineDispensing
 from app.models.medical_record import MedicalRecord
 from app.models.doctor import Doctor
 from app.models.user import User
@@ -40,7 +41,8 @@ router = APIRouter(
 
 @router.post(
     "/",
-    response_model=PrescriptionResponse
+    response_model=PrescriptionResponse,
+    status_code=201
 )
 async def create_prescription(
     prescription: PrescriptionCreate,
@@ -115,6 +117,7 @@ async def create_prescription(
         frequency=prescription.frequency,
         duration=prescription.duration,
         instructions=prescription.instructions,
+        prescribed_quantity=prescription.prescribed_quantity,
         is_active=True,
     )
 
@@ -274,7 +277,8 @@ async def get_all_prescriptions(
 
 @router.get(
     "/{prescription_id}",
-    response_model=PrescriptionResponse
+    response_model=PrescriptionResponse,
+    status_code=201
 )
 async def get_prescription(
     prescription_id: int,
@@ -475,7 +479,8 @@ async def get_prescription(
 
 @router.put(
     "/{prescription_id}",
-    response_model=PrescriptionResponse
+    response_model=PrescriptionResponse,
+    status_code=200
 )
 async def update_prescription(
     prescription_id: int,
@@ -509,9 +514,9 @@ async def update_prescription(
     # ========================================================
 
     result = await db.execute(
-        select(Prescription).where(
-            Prescription.id == prescription_id
-        )
+        select(Prescription)
+        .where(Prescription.id == prescription_id)
+        .with_for_update()
     )
 
     db_prescription = result.scalar_one_or_none()
@@ -531,6 +536,20 @@ async def update_prescription(
         raise HTTPException(
             status_code=400,
             detail="Cannot update an inactive prescription"
+        )
+
+    # Do not modify a prescription after medicine has been dispensed.
+    dispensing_result = await db.execute(
+        select(MedicineDispensing.id).where(
+            MedicineDispensing.prescription_id == db_prescription.id,
+            MedicineDispensing.is_active.is_(True),
+        ).limit(1)
+    )
+
+    if dispensing_result.scalar_one_or_none() is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot update a prescription with active dispensing history"
         )
 
     # ========================================================
@@ -644,9 +663,9 @@ async def delete_prescription(
     # ========================================================
 
     result = await db.execute(
-        select(Prescription).where(
-            Prescription.id == prescription_id
-        )
+        select(Prescription)
+        .where(Prescription.id == prescription_id)
+        .with_for_update()
     )
 
     db_prescription = result.scalar_one_or_none()
@@ -666,6 +685,20 @@ async def delete_prescription(
         raise HTTPException(
             status_code=400,
             detail="Prescription is already deleted"
+        )
+
+    # Do not modify a prescription after medicine has been dispensed.
+    dispensing_result = await db.execute(
+        select(MedicineDispensing.id).where(
+            MedicineDispensing.prescription_id == db_prescription.id,
+            MedicineDispensing.is_active.is_(True),
+        ).limit(1)
+    )
+
+    if dispensing_result.scalar_one_or_none() is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot delete a prescription with active dispensing history"
         )
 
     # ========================================================

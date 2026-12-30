@@ -2,7 +2,7 @@
 from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, func
 
 from app.core.auth import get_current_user
 from app.core.database import DBSessionDep
@@ -124,6 +124,40 @@ async def dispense_medicine(
         raise HTTPException(
             status_code=404,
             detail="Prescription not found"
+        )
+
+
+    # --------------------------------------------------------
+    # 3A. Validate prescribed quantity and remaining quantity
+    # --------------------------------------------------------
+
+    if prescription.prescribed_quantity is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Prescribed quantity is unknown. Contact the doctor before dispensing."
+        )
+
+    dispensed_result = await db.execute(
+        select(
+            func.coalesce(func.sum(MedicineDispensing.quantity), 0)
+        ).where(
+            MedicineDispensing.prescription_id == prescription.id,
+            MedicineDispensing.is_active.is_(True),
+        )
+    )
+
+    total_already_dispensed = dispensed_result.scalar_one()
+    remaining_quantity = (
+        prescription.prescribed_quantity - total_already_dispensed
+    )
+
+    if dispensing.quantity > remaining_quantity:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Requested quantity exceeds remaining prescribed quantity "
+                f"({remaining_quantity})"
+            )
         )
 
     # --------------------------------------------------------

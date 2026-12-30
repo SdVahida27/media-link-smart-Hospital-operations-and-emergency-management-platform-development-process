@@ -30,6 +30,11 @@ class Prescription(Base):
         nullable=False
     )
 
+    prescribed_quantity = Column(
+        Integer,
+        nullable=True
+    )
+
     dosage = Column(
         String(100),
         nullable=False
