@@ -385,3 +385,104 @@ async def test_dispensed_prescription_cannot_be_deleted(
 
     finally:
         restore_authenticated_user(previous)
+
+@pytest.mark.asyncio
+async def test_patient_can_only_list_own_prescriptions(
+    api_client, db_session
+):
+    context = await create_test_context(db_session)
+
+    # Create a prescription for the logged-in patient.
+    own_prescription = Prescription(
+        medical_record_id=context["medical_record"].id,
+        medicine_name="Own Patient Medicine",
+        prescribed_quantity=10,
+        dosage="500 mg",
+        frequency="Once daily",
+        duration="5 days",
+        instructions="After food",
+        is_active=True,
+    )
+
+    second_own_prescription = Prescription(
+        medical_record_id=context["medical_record"].id,
+        medicine_name="Second Own Medicine",
+        prescribed_quantity=5,
+        dosage="250 mg",
+        frequency="Twice daily",
+        duration="3 days",
+        instructions="After food",
+        is_active=True,
+    )
+
+    # Create another patient in the same hospital.
+    other_patient = await create_user(
+        db_session,
+        8,
+        context["hospital"].id,
+    )
+
+    other_appointment = Appointment(
+        patient_id=other_patient.id,
+        doctor_id=context["doctor"].id,
+        appointment_date=date.today(),
+        appointment_time=time(11, 0),
+        reason="Another patient checkup",
+        status="Completed",
+        is_active=True,
+    )
+    db_session.add(other_appointment)
+    await db_session.flush()
+
+    other_record = MedicalRecord(
+        appointment_id=other_appointment.id,
+        patient_id=other_patient.id,
+        doctor_id=context["doctor"].id,
+        symptoms="Headache",
+        diagnosis="Test diagnosis",
+        treatment="Test treatment",
+        notes="Other patient record",
+        is_active=True,
+    )
+    db_session.add(other_record)
+    await db_session.flush()
+
+    other_prescription = Prescription(
+        medical_record_id=other_record.id,
+        medicine_name="Other Patient Medicine",
+        prescribed_quantity=3,
+        dosage="100 mg",
+        frequency="Once daily",
+        duration="3 days",
+        instructions="After food",
+        is_active=True,
+    )
+
+    db_session.add_all([
+        own_prescription,
+        second_own_prescription,
+        other_prescription,
+    ])
+    await db_session.flush()
+
+    expected_ids = {
+        own_prescription.id,
+        second_own_prescription.id,
+    }
+
+    previous = set_authenticated_user(context["patient_user"])
+
+    try:
+        response = await api_client.get("/api/prescriptions/")
+
+        assert response.status_code == 200, response.text
+
+        returned_ids = {
+            item["id"] for item in response.json()
+        }
+
+        assert returned_ids == expected_ids
+        assert other_prescription.id not in returned_ids
+
+    finally:
+        restore_authenticated_user(previous)

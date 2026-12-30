@@ -212,14 +212,23 @@ async def get_all_prescriptions(
     # PATIENT
     # role_id = 8
     #
-    # Patient cannot see all prescriptions
+    # Patient can see ONLY their own prescriptions
     # ========================================================
 
     elif current_user.role_id == 8:
 
-        raise HTTPException(
-            status_code=403,
-            detail="Patients can only view their own prescriptions"
+        result = await db.execute(
+            select(Prescription)
+            .join(
+                MedicalRecord,
+                Prescription.medical_record_id == MedicalRecord.id
+            )
+            .where(
+                MedicalRecord.patient_id == current_user.id,
+                MedicalRecord.is_active.is_(True),
+                Prescription.is_active.is_(True),
+            )
+            .order_by(Prescription.id.desc())
         )
 
     # ========================================================
