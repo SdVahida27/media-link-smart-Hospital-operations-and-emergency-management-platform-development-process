@@ -333,3 +333,40 @@ async def test_unknown_prescribed_quantity_blocks_dispensing(
 
     finally:
         restore_authenticated_user(previous)
+
+@pytest.mark.asyncio
+async def test_inactive_pharmacist_cannot_dispense(
+    api_client, db_session
+):
+    context = await create_dispensing_context(
+        db_session,
+        prescribed_quantity=10,
+        already_dispensed=0,
+    )
+
+    context["pharmacist"].is_active = False
+    await db_session.flush()
+
+    previous = set_authenticated_user(context["pharmacist_user"])
+
+    try:
+        response = await api_client.post(
+            "/api/medicine-dispensing/",
+            json=valid_dispensing_payload(context, 1),
+        )
+
+        assert response.status_code == 403, response.text
+
+        await db_session.refresh(context["medicine"])
+        assert context["medicine"].quantity == 20
+
+        result = await db_session.execute(
+            select(func.count(MedicineDispensing.id)).where(
+                MedicineDispensing.prescription_id
+                == context["prescription"].id,
+            )
+        )
+        assert result.scalar_one() == 0
+
+    finally:
+        restore_authenticated_user(previous)
